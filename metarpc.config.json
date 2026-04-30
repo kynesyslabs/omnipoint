@@ -1,0 +1,24 @@
+{
+  "source": {
+    "url": "file://rpc-list.json",
+    "refreshIntervalSec": 600
+  },
+  "probe": {
+    "pingIntervalSec": 60,
+    "handshakeIntervalSec": 300,
+    "pingTimeoutMs": 5000,
+    "handshakeTimeoutMs": 10000,
+    "windowSize": 20,
+    "maxBlockLag": 5
+  },
+  "forward": {
+    "strategy": "best",
+    "maxRetries": 2,
+    "allowStale": false
+  },
+  "server": {
+    "port": 8080,
+    "host": "0.0.0.0"
+  },
+  "logLevel": "info"
+}

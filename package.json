@@ -1,0 +1,24 @@
+{
+  "name": "metarpc",
+  "module": "src/index.ts",
+  "main": "src/index.ts",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "metarpc": "src/index.ts"
+  },
+  "scripts": {
+    "start": "bun run src/index.ts serve",
+    "dev": "bun run --watch src/index.ts serve",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^5"
+  },
+  "dependencies": {
+    "@kynesyslabs/demosdk": "2.11.6"
+  }
+}
