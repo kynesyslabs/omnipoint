@@ -63,12 +63,43 @@ export function createServer(
 
       // Status
       if (method === "GET" && url.pathname === "/status") {
+        const all = store.getAll();
+        const summary = {
+          total: all.length,
+          healthy: all.filter((e) => e.healthy).length,
+          stale: all.filter((e) => e.stale).length,
+          unhealthy: all.filter((e) => !e.healthy).length,
+          sourceError: store.getSourceError(),
+          fetchedAt: store.getFetchedAt(),
+        };
+        const rpcs = all.map((s) => ({
+          name: s.endpoint.name,
+          url: s.endpoint.url,
+          weight: s.endpoint.weight,
+          tags: s.endpoint.tags,
+          healthy: s.healthy,
+          stale: s.stale,
+          score: Number(s.score.toFixed(3)),
+          lastPing: s.lastPing
+            ? {
+                reachable: s.lastPing.reachable,
+                latencyMs: s.lastPing.latencyMs,
+                blockNumber: s.lastPing.blockNumber,
+                timestamp: s.lastPing.timestamp,
+              }
+            : null,
+          lastHandshake: s.lastHandshake
+            ? {
+                success: s.lastHandshake.success,
+                latencyMs: s.lastHandshake.latencyMs,
+                blockNumber: s.lastHandshake.blockNumber,
+                peerIdentity: s.lastHandshake.peerIdentity,
+                timestamp: s.lastHandshake.timestamp,
+              }
+            : null,
+        }));
         return new Response(
-          JSON.stringify({
-            endpoints: store.getAll(),
-            sourceError: store.getSourceError(),
-            fetchedAt: store.getFetchedAt(),
-          }, null, 2),
+          JSON.stringify({ summary, rpcs, endpoints: all }, null, 2),
           { headers: { "Content-Type": "application/json" } }
         );
       }
@@ -130,8 +161,8 @@ export function createServer(
         }
       }
 
-      // Forwarder
-      if (url.pathname.startsWith("/rpc")) {
+      // Forwarder (root / and /rpc/* both forward)
+      if (url.pathname === "/" || url.pathname.startsWith("/rpc")) {
         inFlight++;
         const reqId = nextReqId();
         try {

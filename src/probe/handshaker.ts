@@ -90,7 +90,57 @@ async function fetchBlockNumber(
   return { blockNumber: typeof data.response === "number" ? data.response : null, latencyMs };
 }
 
-export async function handshakeEndpoint(url: string, timeoutMs: number): Promise<HandshakeResult> {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function makeFailureResult(
+  err: any,
+  timeoutMs: number,
+  elapsed: number
+): HandshakeResult {
+  if (err.name === "AbortError") {
+    return {
+      kind: "handshake",
+      timestamp: Date.now(),
+      success: false,
+      peerIdentity: null,
+      blockNumber: null,
+      latencyMs: timeoutMs,
+      failure: "timeout",
+      error: "Request aborted",
+    };
+  }
+
+  if (err instanceof ProbeError) {
+    return {
+      kind: "handshake",
+      timestamp: Date.now(),
+      success: false,
+      peerIdentity: null,
+      blockNumber: null,
+      latencyMs: err.latencyMs ?? elapsed,
+      failure: err.category,
+      error: err.message,
+    };
+  }
+
+  return {
+    kind: "handshake",
+    timestamp: Date.now(),
+    success: false,
+    peerIdentity: null,
+    blockNumber: null,
+    latencyMs: timeoutMs,
+    failure: "network_error",
+    error: err.message ?? String(err),
+  };
+}
+
+async function tryHandshake(
+  url: string,
+  timeoutMs: number
+): Promise<{ success: true; identity: string; blockNumber: number | null; latencyMs: number } | { success: false; err: any; elapsed: number }> {
   const start = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -99,56 +149,43 @@ export async function handshakeEndpoint(url: string, timeoutMs: number): Promise
     const { identity } = await fetchPeerIdentity(url, controller.signal);
     const { blockNumber } = await fetchBlockNumber(url, controller.signal);
     clearTimeout(timer);
-    const latencyMs = Date.now() - start;
+    return { success: true, identity, blockNumber, latencyMs: Date.now() - start };
+  } catch (err: any) {
+    clearTimeout(timer);
+    return { success: false, err, elapsed: Date.now() - start };
+  }
+}
 
+export async function handshakeEndpoint(url: string, timeoutMs: number): Promise<HandshakeResult> {
+  const first = await tryHandshake(url, timeoutMs);
+
+  if (first.success) {
     return {
       kind: "handshake",
       timestamp: Date.now(),
       success: true,
-      peerIdentity: identity,
-      blockNumber,
-      latencyMs,
+      peerIdentity: first.identity,
+      blockNumber: first.blockNumber,
+      latencyMs: first.latencyMs,
       failure: "ok",
     };
-  } catch (err: any) {
-    clearTimeout(timer);
-    const elapsed = Date.now() - start;
+  }
 
-    if (err.name === "AbortError") {
-      return {
-        kind: "handshake",
-        timestamp: Date.now(),
-        success: false,
-        peerIdentity: null,
-        blockNumber: null,
-        latencyMs: timeoutMs,
-        failure: "timeout",
-        error: "Request aborted",
-      };
-    }
+  // Retry after 3 seconds
+  await sleep(3000);
+  const second = await tryHandshake(url, timeoutMs);
 
-    if (err instanceof ProbeError) {
-      return {
-        kind: "handshake",
-        timestamp: Date.now(),
-        success: false,
-        peerIdentity: null,
-        blockNumber: null,
-        latencyMs: err.latencyMs ?? elapsed,
-        failure: err.category,
-        error: err.message,
-      };
-    }
-
+  if (second.success) {
     return {
       kind: "handshake",
       timestamp: Date.now(),
-      success: false,
-      peerIdentity: null,
-      blockNumber: null,
-      latencyMs: timeoutMs,
-      failure: "network_error",
-      error: err.message ?? String(err),
+      success: true,
+      peerIdentity: second.identity,
+      blockNumber: second.blockNumber,
+      latencyMs: first.elapsed + 3000 + (second as any).latencyMs,
+      failure: "ok",
     };
   }
+
+  return makeFailureResult(second.err, timeoutMs, second.elapsed);
 }
