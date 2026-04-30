@@ -1,11 +1,11 @@
 {
-  "name": "metarpc",
+  "name": "omnipoint",
   "module": "src/index.ts",
   "main": "src/index.ts",
   "type": "module",
   "private": true,
   "bin": {
-    "metarpc": "src/index.ts"
+    "omnipoint": "src/index.ts"
   },
   "scripts": {
     "start": "bun run src/index.ts serve",

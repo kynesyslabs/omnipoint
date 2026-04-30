@@ -118,43 +118,43 @@ function fromFlat(flat: Record<string, any>): Partial<Config> {
 function fromEnv(): Partial<Config> {
   const e = process.env;
   const cfg: Partial<Config> = {};
-  if (e.METARPC_SOURCE_URL) {
-    cfg.source = { url: e.METARPC_SOURCE_URL, refreshIntervalSec: Number(e.METARPC_SOURCE_REFRESH_SEC ?? 600) };
-  } else if (e.METARPC_SOURCE_REFRESH_SEC) {
-    cfg.source = { url: "", refreshIntervalSec: Number(e.METARPC_SOURCE_REFRESH_SEC) };
+  if (e.OMNIPOINT_SOURCE_URL) {
+    cfg.source = { url: e.OMNIPOINT_SOURCE_URL, refreshIntervalSec: Number(e.OMNIPOINT_SOURCE_REFRESH_SEC ?? 600) };
+  } else if (e.OMNIPOINT_SOURCE_REFRESH_SEC) {
+    cfg.source = { url: "", refreshIntervalSec: Number(e.OMNIPOINT_SOURCE_REFRESH_SEC) };
   }
   if (
-    e.METARPC_PING_SEC ||
-    e.METARPC_HANDSHAKE_SEC ||
-    e.METARPC_PING_TIMEOUT_MS ||
-    e.METARPC_HANDSHAKE_TIMEOUT_MS ||
-    e.METARPC_WINDOW ||
-    e.METARPC_MAX_BLOCK_LAG
+    e.OMNIPOINT_PING_SEC ||
+    e.OMNIPOINT_HANDSHAKE_SEC ||
+    e.OMNIPOINT_PING_TIMEOUT_MS ||
+    e.OMNIPOINT_HANDSHAKE_TIMEOUT_MS ||
+    e.OMNIPOINT_WINDOW ||
+    e.OMNIPOINT_MAX_BLOCK_LAG
   ) {
     cfg.probe = {
-      pingIntervalSec: Number(e.METARPC_PING_SEC ?? 60),
-      handshakeIntervalSec: Number(e.METARPC_HANDSHAKE_SEC ?? 300),
-      pingTimeoutMs: Number(e.METARPC_PING_TIMEOUT_MS ?? 5000),
-      handshakeTimeoutMs: Number(e.METARPC_HANDSHAKE_TIMEOUT_MS ?? 10000),
-      windowSize: Number(e.METARPC_WINDOW ?? 20),
-      maxBlockLag: Number(e.METARPC_MAX_BLOCK_LAG ?? 5),
+      pingIntervalSec: Number(e.OMNIPOINT_PING_SEC ?? 60),
+      handshakeIntervalSec: Number(e.OMNIPOINT_HANDSHAKE_SEC ?? 300),
+      pingTimeoutMs: Number(e.OMNIPOINT_PING_TIMEOUT_MS ?? 5000),
+      handshakeTimeoutMs: Number(e.OMNIPOINT_HANDSHAKE_TIMEOUT_MS ?? 10000),
+      windowSize: Number(e.OMNIPOINT_WINDOW ?? 20),
+      maxBlockLag: Number(e.OMNIPOINT_MAX_BLOCK_LAG ?? 5),
     };
   }
-  if (e.METARPC_STRATEGY || e.METARPC_MAX_RETRIES || e.METARPC_ALLOW_STALE) {
+  if (e.OMNIPOINT_STRATEGY || e.OMNIPOINT_MAX_RETRIES || e.OMNIPOINT_ALLOW_STALE) {
     cfg.forward = {
-      strategy: (e.METARPC_STRATEGY as ForwardStrategy) ?? "best",
-      maxRetries: Number(e.METARPC_MAX_RETRIES ?? 2),
-      allowStale: e.METARPC_ALLOW_STALE === "true",
+      strategy: (e.OMNIPOINT_STRATEGY as ForwardStrategy) ?? "best",
+      maxRetries: Number(e.OMNIPOINT_MAX_RETRIES ?? 2),
+      allowStale: e.OMNIPOINT_ALLOW_STALE === "true",
     };
   }
   if (e.PORT || e.HOST) {
     cfg.server = { port: Number(e.PORT ?? 8080), host: e.HOST ?? "0.0.0.0" };
   }
-  if (e.METARPC_REFRESH_TOKEN) {
-    cfg.auth = { refreshToken: e.METARPC_REFRESH_TOKEN };
+  if (e.OMNIPOINT_REFRESH_TOKEN) {
+    cfg.auth = { refreshToken: e.OMNIPOINT_REFRESH_TOKEN };
   }
-  if (e.METARPC_SNAPSHOT) {
-    cfg.persist = { snapshotPath: e.METARPC_SNAPSHOT };
+  if (e.OMNIPOINT_SNAPSHOT) {
+    cfg.persist = { snapshotPath: e.OMNIPOINT_SNAPSHOT };
   }
   if (e.LOG_LEVEL) cfg.logLevel = e.LOG_LEVEL;
   return cfg;
@@ -215,7 +215,7 @@ function merge(base: Config, ...partials: Partial<Config>[]): Config {
 }
 
 export function loadConfig(argv: string[] = process.argv.slice(2)): Config {
-  let configPath = "metarpc.config.json";
+  let configPath = "omnipoint.config.json";
   const configIdx = argv.indexOf("--config");
   if (configIdx !== -1 && argv[configIdx + 1]) {
     configPath = argv[configIdx + 1]!;
@@ -228,7 +228,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): Config {
   const cfg = merge(DEFAULTS, fileCfg, envCfg, cliCfg);
 
   if (!cfg.source.url) {
-    throw new Error("Config error: source.url is required (set METARPC_SOURCE_URL or --source-url)");
+    throw new Error("Config error: source.url is required (set OMNIPOINT_SOURCE_URL or --source-url)");
   }
   if (cfg.probe.windowSize < 1) {
     throw new Error("Config error: probe.windowSize must be >= 1");

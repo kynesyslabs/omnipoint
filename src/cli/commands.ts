@@ -11,11 +11,14 @@ import { bestStrategy } from "../forward/strategies.js";
 function makeLogger(level: string) {
   const levels = { debug: 0, info: 1, warn: 2, error: 3 };
   const current = levels[level as keyof typeof levels] ?? 1;
+  const log = (lvl: string, msg: string) => {
+    console.log(JSON.stringify({ level: lvl, message: msg, time: new Date().toISOString() }));
+  };
   return {
-    debug: (msg: string) => { if (current <= 0) console.log(JSON.stringify({ level: "debug", message: msg, time: new Date().toISOString() })); },
-    info: (msg: string) => { if (current <= 1) console.log(JSON.stringify({ level: "info", message: msg, time: new Date().toISOString() })); },
-    warn: (msg: string) => { if (current <= 2) console.log(JSON.stringify({ level: "warn", message: msg, time: new Date().toISOString() })); },
-    error: (msg: string) => { if (current <= 3) console.log(JSON.stringify({ level: "error", message: msg, time: new Date().toISOString() })); },
+    debug: (msg: string) => { if (current <= 0) log("debug", msg); },
+    info: (msg: string) => { if (current <= 1) log("info", msg); },
+    warn: (msg: string) => { if (current <= 2) log("warn", msg); },
+    error: (msg: string) => { if (current <= 3) log("error", msg); },
   };
 }
 
@@ -72,7 +75,7 @@ export async function serveCommand(config: Config) {
   }
 
   const { server } = createServer(config, store, scheduler, scorer, logger);
-  logger.info(`MetaRPC listening on http://${config.server.host}:${config.server.port}`);
+  logger.info(`OmniPoint listening on http://${config.server.host}:${config.server.port}`);
 
   // Restore snapshot on startup if present
   if (config.persist.snapshotPath) {
@@ -195,7 +198,7 @@ export async function watchCommand(config: Config) {
       ]);
     }
     console.clear();
-    console.log("MetaRPC Watch — Ctrl+C to exit\n");
+    console.log("OmniPoint Watch — Ctrl+C to exit\n");
     console.log(formatTable(rows));
   };
 

@@ -25,7 +25,7 @@ async function main() {
       break;
     default:
       console.error(`Unknown command: ${command}`);
-      console.error("Usage: metarpc <serve|probe|list|watch|best> [options]");
+      console.error("Usage: omnipoint <serve|probe|list|watch|best> [options]");
       process.exit(1);
   }
 }

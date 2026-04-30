@@ -2,14 +2,15 @@ import type { Config } from "../types.js";
 import type { EndpointStore } from "../store/endpointStore.js";
 import type { ProbeScheduler } from "../probe/scheduler.js";
 import type { Scorer } from "../store/scorer.js";
-import { formatMetrics } from "./metrics.js";
+import { formatMetrics, type ForwardMetrics } from "./metrics.js";
+import { OPENAPI_SPEC, getDocsHtml } from "./openapi.js";
 import { getStrategy } from "../forward/strategies.js";
 import { forwardRequest, stripRpcPrefix } from "../forward/proxy.js";
 import { fetchSource } from "../source/fetcher.js";
 
-interface ForwardMetrics {
-  total: Map<string, number>;
-  latency: Map<string, number[]>;
+let requestSeq = 0;
+function nextReqId(): string {
+  return `req-${++requestSeq}`;
 }
 
 export function createServer(
@@ -17,21 +18,13 @@ export function createServer(
   store: EndpointStore,
   scheduler: ProbeScheduler,
   scorer: Scorer,
-  logger: { info: (msg: string) => void; error: (msg: string) => void }
+  logger: { info: (msg: string) => void; error: (msg: string) => void; warn: (msg: string) => void; debug: (msg: string) => void }
 ) {
   let inFlight = 0;
   let shuttingDown = false;
-  const forwardMetrics: ForwardMetrics = { total: new Map(), latency: new Map() };
+  const forwardMetrics: ForwardMetrics = { total: new Map(), latency: new Map(), errors: new Map() };
 
   const strategy = getStrategy(config.forward.strategy);
-
-  async function handleRefresh(): Promise<Response> {
-    if (!config.auth.refreshToken) {
-      return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
-    }
-    // In a real server we'd parse headers from the request object; this is handled in the route handler
-    return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
-  }
 
   const server = Bun.serve({
     port: config.server.port,
@@ -46,9 +39,26 @@ export function createServer(
 
       // Health
       if (method === "GET" && url.pathname === "/health") {
-        return new Response(JSON.stringify({ status: "ok" }), {
-          headers: { "Content-Type": "application/json" },
-        });
+        const endpoints = store.getAll();
+        const healthy = endpoints.filter((e) => e.healthy).length;
+        return new Response(
+          JSON.stringify({
+            status: "ok",
+            version: "1.0.0",
+            uptime: Math.floor(process.uptime()),
+            endpoints: {
+              total: endpoints.length,
+              healthy,
+              stale: endpoints.filter((e) => e.stale).length,
+            },
+            source: {
+              url: config.source.url,
+              lastFetch: store.getFetchedAt(),
+              error: store.getSourceError(),
+            },
+          }, null, 2),
+          { headers: { "Content-Type": "application/json" } }
+        );
       }
 
       // Status
@@ -77,8 +87,22 @@ export function createServer(
 
       // Metrics
       if (method === "GET" && url.pathname === "/metrics") {
-        return new Response(formatMetrics(store), {
+        return new Response(formatMetrics(store, forwardMetrics), {
           headers: { "Content-Type": "text/plain; version=0.0.4" },
+        });
+      }
+
+      // OpenAPI spec
+      if (method === "GET" && url.pathname === "/openapi.json") {
+        return new Response(JSON.stringify(OPENAPI_SPEC, null, 2), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      // API docs UI (Scalar)
+      if (method === "GET" && url.pathname === "/docs") {
+        return new Response(getDocsHtml(), {
+          headers: { "Content-Type": "text/html" },
         });
       }
 
@@ -96,10 +120,12 @@ export function createServer(
           const endpoints = await fetchSource(config.source.url);
           store.updateEndpoints(endpoints);
           await scheduler.runNow();
+          logger.info(`Manual refresh: loaded ${endpoints.length} endpoints`);
           return new Response(JSON.stringify({ ok: true, count: endpoints.length }), {
             headers: { "Content-Type": "application/json" },
           });
         } catch (err: any) {
+          logger.error(`Manual refresh failed: ${err.message}`);
           return new Response(JSON.stringify({ error: err.message }), { status: 502 });
         }
       }
@@ -107,17 +133,21 @@ export function createServer(
       // Forwarder
       if (url.pathname.startsWith("/rpc")) {
         inFlight++;
+        const reqId = nextReqId();
         try {
           const path = stripRpcPrefix(url.pathname) + url.search;
           const endpoints = store.getAll();
           let attempt = 0;
           const maxRetries = config.forward.maxRetries;
 
+          logger.debug(`[${reqId}] forward ${method} ${path} strategy=${config.forward.strategy}`);
+
           while (true) {
             const ep = strategy(endpoints, config.forward.allowStale);
             if (!ep) {
+              logger.warn(`[${reqId}] no healthy upstream available`);
               return new Response(
-                JSON.stringify({ error: "No healthy upstream endpoints available" }),
+                JSON.stringify({ error: "No healthy upstream endpoints available", reqId }),
                 { status: 503 }
               );
             }
@@ -129,25 +159,31 @@ export function createServer(
               forwardMetrics.total.set(ep.name, (forwardMetrics.total.get(ep.name) ?? 0) + 1);
               const latArr = forwardMetrics.latency.get(ep.name) ?? [];
               latArr.push(latency);
+              if (latArr.length > 100) latArr.shift();
               forwardMetrics.latency.set(ep.name, latArr);
 
               if (upstream.status >= 500 && config.forward.strategy === "failover" && attempt < maxRetries) {
                 attempt++;
-                logger.info(`Upstream ${ep.name} returned ${upstream.status}, failover attempt ${attempt}`);
+                logger.info(`[${reqId}] upstream ${ep.name} returned ${upstream.status}, failover attempt ${attempt}`);
                 continue;
               }
+
+              logger.info(`[${reqId}] forwarded to ${ep.name} latency=${latency}ms status=${upstream.status}`);
               return upstream;
             } catch (err: any) {
+              forwardMetrics.errors.set(ep.name, (forwardMetrics.errors.get(ep.name) ?? 0) + 1);
               if (config.forward.strategy === "failover" && attempt < maxRetries) {
                 attempt++;
-                logger.info(`Upstream ${ep.name} failed (${err.message}), failover attempt ${attempt}`);
+                logger.info(`[${reqId}] upstream ${ep.name} failed (${err.message}), failover attempt ${attempt}`);
                 continue;
               }
+              logger.error(`[${reqId}] upstream ${ep.name} failed after ${attempt} retries: ${err.message}`);
               return new Response(
                 JSON.stringify({
                   error: "Bad Gateway",
                   upstream: ep.url,
                   detail: err.message ?? String(err),
+                  reqId,
                 }),
                 { status: 502 }
               );

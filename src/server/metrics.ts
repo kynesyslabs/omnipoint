@@ -1,31 +1,71 @@
 import type { EndpointStore } from "../store/endpointStore.js";
 
-export function formatMetrics(store: EndpointStore): string {
+export interface ForwardMetrics {
+  total: Map<string, number>;
+  latency: Map<string, number[]>;
+  errors: Map<string, number>;
+}
+
+const START_TIME = Date.now();
+
+export function formatMetrics(store: EndpointStore, forwardMetrics?: ForwardMetrics): string {
   const lines: string[] = [];
   const endpoints = store.getAll();
 
-  lines.push("# HELP metarpc_probe_latency_ms Probe latency in milliseconds");
-  lines.push("# TYPE metarpc_probe_latency_ms histogram");
+  // Uptime
+  lines.push("# HELP omnipoint_uptime_seconds Service uptime in seconds");
+  lines.push("# TYPE omnipoint_uptime_seconds counter");
+  lines.push(`omnipoint_uptime_seconds ${Math.floor((Date.now() - START_TIME) / 1000)}`);
+
+  // Source info
+  lines.push("# HELP omnipoint_source_last_fetch_timestamp Unix timestamp of last successful source fetch");
+  lines.push("# TYPE omnipoint_source_last_fetch_timestamp gauge");
+  lines.push(`omnipoint_source_last_fetch_timestamp ${store.getFetchedAt()}`);
+
+  lines.push("# HELP omnipoint_source_error Whether the last source fetch failed (1=error, 0=ok)");
+  lines.push("# TYPE omnipoint_source_error gauge");
+  lines.push(`omnipoint_source_error ${store.getSourceError() ? 1 : 0}`);
+
+  // Endpoint counts
+  const healthyCount = endpoints.filter((e) => e.healthy).length;
+  const staleCount = endpoints.filter((e) => e.stale).length;
+  lines.push("# HELP omnipoint_endpoints_total Total number of configured endpoints");
+  lines.push("# TYPE omnipoint_endpoints_total gauge");
+  lines.push(`omnipoint_endpoints_total ${endpoints.length}`);
+
+  lines.push("# HELP omnipoint_endpoints_healthy Number of healthy endpoints");
+  lines.push("# TYPE omnipoint_endpoints_healthy gauge");
+  lines.push(`omnipoint_endpoints_healthy ${healthyCount}`);
+
+  lines.push("# HELP omnipoint_endpoints_stale Number of stale endpoints");
+  lines.push("# TYPE omnipoint_endpoints_stale gauge");
+  lines.push(`omnipoint_endpoints_stale ${staleCount}`);
+
+  // Probe latency histogram (last N per endpoint)
+  lines.push("# HELP omnipoint_probe_latency_ms Probe latency in milliseconds");
+  lines.push("# TYPE omnipoint_probe_latency_ms histogram");
   for (const state of endpoints) {
     for (const p of state.window.pings) {
-      lines.push(`metarpc_probe_latency_ms{endpoint="${state.endpoint.name}",kind="ping"} ${p.latencyMs}`);
+      lines.push(`omnipoint_probe_latency_ms{endpoint="${state.endpoint.name}",kind="ping"} ${p.latencyMs}`);
     }
     for (const h of state.window.handshakes) {
-      lines.push(`metarpc_probe_latency_ms{endpoint="${state.endpoint.name}",kind="handshake"} ${h.latencyMs}`);
+      lines.push(`omnipoint_probe_latency_ms{endpoint="${state.endpoint.name}",kind="handshake"} ${h.latencyMs}`);
     }
   }
 
-  lines.push("# HELP metarpc_probe_success_total Total successful probes");
-  lines.push("# TYPE metarpc_probe_success_total counter");
+  // Probe success counters
+  lines.push("# HELP omnipoint_probe_success_total Total successful probes");
+  lines.push("# TYPE omnipoint_probe_success_total counter");
   for (const state of endpoints) {
     const pingOk = state.window.pings.filter((p) => p.reachable).length;
     const hsOk = state.window.handshakes.filter((h) => h.success).length;
-    lines.push(`metarpc_probe_success_total{endpoint="${state.endpoint.name}",kind="ping"} ${pingOk}`);
-    lines.push(`metarpc_probe_success_total{endpoint="${state.endpoint.name}",kind="handshake"} ${hsOk}`);
+    lines.push(`omnipoint_probe_success_total{endpoint="${state.endpoint.name}",kind="ping"} ${pingOk}`);
+    lines.push(`omnipoint_probe_success_total{endpoint="${state.endpoint.name}",kind="handshake"} ${hsOk}`);
   }
 
-  lines.push("# HELP metarpc_probe_failure_total Total failed probes");
-  lines.push("# TYPE metarpc_probe_failure_total counter");
+  // Probe failure counters with reasons
+  lines.push("# HELP omnipoint_probe_failure_total Total failed probes");
+  lines.push("# TYPE omnipoint_probe_failure_total counter");
   for (const state of endpoints) {
     const pingFails = state.window.pings.filter((p) => !p.reachable);
     const hsFails = state.window.handshakes.filter((h) => !h.success);
@@ -37,24 +77,47 @@ export function formatMetrics(store: EndpointStore): string {
       reasons.set(h.failure, (reasons.get(h.failure) ?? 0) + 1);
     }
     for (const [reason, count] of reasons) {
-      lines.push(`metarpc_probe_failure_total{endpoint="${state.endpoint.name}",kind="probe",reason="${reason}"} ${count}`);
+      lines.push(`omnipoint_probe_failure_total{endpoint="${state.endpoint.name}",kind="probe",reason="${reason}"} ${count}`);
     }
   }
 
-  lines.push("# HELP metarpc_endpoint_healthy Whether endpoint is healthy (1=healthy, 0=unhealthy)");
-  lines.push("# TYPE metarpc_endpoint_healthy gauge");
+  // Endpoint health gauge
+  lines.push("# HELP omnipoint_endpoint_healthy Whether endpoint is healthy (1=healthy, 0=unhealthy)");
+  lines.push("# TYPE omnipoint_endpoint_healthy gauge");
   for (const state of endpoints) {
-    lines.push(`metarpc_endpoint_healthy{endpoint="${state.endpoint.name}"} ${state.healthy ? 1 : 0}`);
+    lines.push(`omnipoint_endpoint_healthy{endpoint="${state.endpoint.name}"} ${state.healthy ? 1 : 0}`);
   }
 
-  lines.push("# HELP metarpc_forward_requests_total Total forwarded requests");
-  lines.push("# TYPE metarpc_forward_requests_total counter");
-  // Forward metrics are tracked externally; placeholder if not available
-  lines.push(`metarpc_forward_requests_total{endpoint="all",result="ok"} 0`);
+  // Block height drift
+  lines.push("# HELP omnipoint_endpoint_block_height Latest known block height per endpoint");
+  lines.push("# TYPE omnipoint_endpoint_block_height gauge");
+  for (const state of endpoints) {
+    const block = state.lastPing?.blockNumber ?? state.lastHandshake?.blockNumber ?? 0;
+    lines.push(`omnipoint_endpoint_block_height{endpoint="${state.endpoint.name}"} ${block}`);
+  }
 
-  lines.push("# HELP metarpc_forward_latency_ms Forward latency in milliseconds");
-  lines.push("# TYPE metarpc_forward_latency_ms histogram");
-  lines.push(`metarpc_forward_latency_ms{endpoint="all"} 0`);
+  // Forward metrics
+  if (forwardMetrics) {
+    lines.push("# HELP omnipoint_forward_requests_total Total forwarded requests");
+    lines.push("# TYPE omnipoint_forward_requests_total counter");
+    for (const [endpoint, count] of forwardMetrics.total) {
+      lines.push(`omnipoint_forward_requests_total{endpoint="${endpoint}",result="ok"} ${count}`);
+    }
+
+    lines.push("# HELP omnipoint_forward_errors_total Total forward errors");
+    lines.push("# TYPE omnipoint_forward_errors_total counter");
+    for (const [endpoint, count] of forwardMetrics.errors) {
+      lines.push(`omnipoint_forward_errors_total{endpoint="${endpoint}"} ${count}`);
+    }
+
+    lines.push("# HELP omnipoint_forward_latency_ms Forward latency in milliseconds");
+    lines.push("# TYPE omnipoint_forward_latency_ms histogram");
+    for (const [endpoint, latencies] of forwardMetrics.latency) {
+      for (const lat of latencies.slice(-50)) {
+        lines.push(`omnipoint_forward_latency_ms{endpoint="${endpoint}"} ${lat}`);
+      }
+    }
+  }
 
   return lines.join("\n") + "\n";
 }
