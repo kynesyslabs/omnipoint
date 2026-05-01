@@ -161,8 +161,17 @@ export function createServer(
         }
       }
 
-      // Forwarder (root / and /rpc/* both forward)
-      if (url.pathname === "/" || url.pathname.startsWith("/rpc")) {
+      // Forwarder: anything not matching a reserved API path goes upstream
+      const isReserved =
+        url.pathname === "/health" ||
+        url.pathname === "/status" ||
+        url.pathname.startsWith("/status/") ||
+        url.pathname === "/metrics" ||
+        url.pathname === "/refresh" ||
+        url.pathname === "/openapi.json" ||
+        url.pathname === "/docs";
+
+      if (!isReserved) {
         inFlight++;
         const reqId = nextReqId();
         try {
