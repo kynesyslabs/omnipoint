@@ -1,3 +1,4 @@
 [
-  { "url": "https://node3.demos.sh", "name": "node3", "weight": 1, "tags": ["mainnet"] }
+  { "url": "https://node3.demos.sh", "name": "node3", "weight": 1, "tags": ["mainnet"] },
+  { "url": "https://node2.demos.sh", "name": "node2", "weight": 1, "tags": ["mainnet"] }
 ]
