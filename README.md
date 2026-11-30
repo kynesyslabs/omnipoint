@@ -133,7 +133,7 @@ Example with `curl`:
 ```bash
 curl -X POST http://localhost:8080/rpc \
   -H "Content-Type: application/json" \
-  -d '{"method":"nodeCall","params":[{"type":"nodeCall","message":"getPeerIdentity","sender":null,"receiver":null,"timestamp":null,"data":{},"extra":""}]}'
+  -d '{"method":"nodeCall","params":[{"type":"nodeCall","message":"getPeerInfo","sender":null,"receiver":null,"timestamp":null,"data":{},"extra":""}]}'
 ```
 
 ## Routing Strategies

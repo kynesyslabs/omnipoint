@@ -18,7 +18,8 @@ export function stripRpcPrefix(pathname: string): string {
 export async function forwardRequest(
   req: Request,
   endpoint: RPCEndpoint,
-  path: string
+  path: string,
+  body: ArrayBuffer | undefined // pre-read by the caller so retries can resend it
 ): Promise<Response> {
   const url = endpoint.url + path;
 
@@ -37,7 +38,7 @@ export async function forwardRequest(
     const upstream = await fetch(url, {
       method: req.method,
       headers,
-      body: req.body,
+      body,
       signal: controller.signal,
       redirect: "follow",
     });

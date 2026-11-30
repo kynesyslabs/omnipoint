@@ -177,14 +177,18 @@ export function createServer(
         try {
           const path = stripRpcPrefix(url.pathname) + url.search;
           const endpoints = store.getAll();
+          const body = req.body ? await req.arrayBuffer() : undefined;
+          let lastFailure: Response | null = null;
           let attempt = 0;
           const maxRetries = config.forward.maxRetries;
 
           logger.debug(`[${reqId}] forward ${method} ${path} strategy=${config.forward.strategy}`);
 
           while (true) {
-            const ep = strategy(endpoints, config.forward.allowStale);
+            const ep = strategy(endpoints, config.forward.allowStale, attempt);
             if (!ep) {
+              // Failover ran out of nodes: report the last real failure, not "no healthy upstream".
+              if (lastFailure) return lastFailure;
               logger.warn(`[${reqId}] no healthy upstream available`);
               return new Response(
                 JSON.stringify({ error: "No healthy upstream endpoints available", reqId }),
@@ -194,7 +198,7 @@ export function createServer(
 
             const start = Date.now();
             try {
-              const upstream = await forwardRequest(req, ep, path);
+              const upstream = await forwardRequest(req, ep, path, body);
               const latency = Date.now() - start;
               forwardMetrics.total.set(ep.name, (forwardMetrics.total.get(ep.name) ?? 0) + 1);
               const latArr = forwardMetrics.latency.get(ep.name) ?? [];
@@ -205,6 +209,8 @@ export function createServer(
               if (upstream.status >= 500 && config.forward.strategy === "failover" && attempt < maxRetries) {
                 attempt++;
                 logger.info(`[${reqId}] upstream ${ep.name} returned ${upstream.status}, failover attempt ${attempt}`);
+                lastFailure?.body?.cancel().catch(() => {});
+                lastFailure = upstream;
                 continue;
               }
 
@@ -212,13 +218,7 @@ export function createServer(
               return upstream;
             } catch (err: any) {
               forwardMetrics.errors.set(ep.name, (forwardMetrics.errors.get(ep.name) ?? 0) + 1);
-              if (config.forward.strategy === "failover" && attempt < maxRetries) {
-                attempt++;
-                logger.info(`[${reqId}] upstream ${ep.name} failed (${err.message}), failover attempt ${attempt}`);
-                continue;
-              }
-              logger.error(`[${reqId}] upstream ${ep.name} failed after ${attempt} retries: ${err.message}`);
-              return new Response(
+              const badGateway = new Response(
                 JSON.stringify({
                   error: "Bad Gateway",
                   upstream: ep.url,
@@ -227,6 +227,15 @@ export function createServer(
                 }),
                 { status: 502 }
               );
+              if (config.forward.strategy === "failover" && attempt < maxRetries) {
+                attempt++;
+                logger.info(`[${reqId}] upstream ${ep.name} failed (${err.message}), failover attempt ${attempt}`);
+                lastFailure?.body?.cancel().catch(() => {});
+                lastFailure = badGateway;
+                continue;
+              }
+              logger.error(`[${reqId}] upstream ${ep.name} failed after ${attempt} retries: ${err.message}`);
+              return badGateway;
             }
           }
         } finally {

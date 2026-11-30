@@ -33,12 +33,8 @@ async function fetchPeerIdentity(
   signal: AbortSignal
 ): Promise<{ identity: string; latencyMs: number }> {
   const start = Date.now();
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(buildBody("getPeerIdentity")),
-    signal,
-  });
+  // Nodes have no getPeerIdentity nodeCall; identity is served by GET /info.
+  const res = await fetch(url + "/info", { signal });
   const latencyMs = Date.now() - start;
 
   if (!res.ok) {
@@ -52,11 +48,11 @@ async function fetchPeerIdentity(
     throw new ProbeError("protocol_error", "Invalid JSON", latencyMs);
   }
 
-  if (data.result !== 200) {
-    throw new ProbeError("protocol_error", `result=${data.result}`, latencyMs);
+  if (typeof data?.identity !== "string" || !data.identity) {
+    throw new ProbeError("protocol_error", "No identity in /info", latencyMs);
   }
 
-  return { identity: String(data.response ?? ""), latencyMs };
+  return { identity: data.identity, latencyMs };
 }
 
 async function fetchBlockNumber(

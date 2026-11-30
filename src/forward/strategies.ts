@@ -1,6 +1,10 @@
 import type { EndpointState, RPCEndpoint, ForwardStrategy } from "../types.js";
 
-export type StrategyFn = (endpoints: EndpointState[], allowStale: boolean) => RPCEndpoint | null;
+export type StrategyFn = (
+  endpoints: EndpointState[],
+  allowStale: boolean,
+  attempt: number
+) => RPCEndpoint | null;
 
 let rrIndex = 0;
 
@@ -70,7 +74,7 @@ export function getStrategy(name: ForwardStrategy): StrategyFn {
     case "round_robin":
       return (eps, allowStale) => roundRobinStrategy(eps, allowStale);
     case "failover":
-      return (eps, allowStale) => failoverStrategy(eps, 0, allowStale);
+      return (eps, allowStale, attempt) => failoverStrategy(eps, attempt, allowStale);
     default:
       return (eps, allowStale) => bestStrategy(eps, allowStale);
   }
