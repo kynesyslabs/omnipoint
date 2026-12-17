@@ -99,9 +99,10 @@ test("a replacement validator must handshake with its chain identity and stay wi
 
 test("an immediate handshake after a conflict coalesces and leaves a new owner", async () => {
   const cfg = loadConfig([]);
-  let requests = 0;
-  const node = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
-    requests++;
+  const requests: string[] = [];
+  const node = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    requests.push(req.method === "GET" ? new URL(req.url).pathname :
+      (await req.json() as { params: [{ message: string }] }).params[0].message);
     return Response.json(req.method === "GET" ? { identity: "0xbb" } : { result: 200, response: 1 });
   } });
   try {
@@ -118,7 +119,7 @@ test("an immediate handshake after a conflict coalesces and leaves a new owner",
     expect(state.healthy).toBe(false);
     for (let i = 0; i < 100 && !state.healthy; i++) await Bun.sleep(5);
     expect(state.healthy).toBe(true);
-    expect(requests).toBe(2);
+    expect(requests).toEqual(["/info", "getLastBlockNumber", "getNetworkInfo"]);
     expect(store.affinity.get("aa")).toBeUndefined();
     expect(store.affinity.get("bb")).toBe(url);
   } finally { node.stop(true); }

@@ -23,7 +23,14 @@ export interface PingResult {
   error?: string;
 }
 
+export interface NetworkInfo {
+  chainId: number | null;
+  signatureDomain: boolean;
+  nonceEnforcement: boolean;
+}
+
 export interface HandshakeResult {
+  networkInfo?: NetworkInfo;
   kind: "handshake";
   timestamp: number;
   success: boolean;
@@ -79,6 +86,7 @@ export interface Limits {
 }
 
 export interface Config {
+  chainId?: number;
   limits: Limits;
   trustForwardedFor: string[];
   // This instance's public addresses, refused as web2 targets in addition

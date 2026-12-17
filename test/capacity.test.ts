@@ -94,6 +94,11 @@ async function run(scenario: string, competitors = 0, variant = "signed", invali
         const executeDelay = scenario === "slowNat" || scenario === "natBurst" ? 1000 : 300;
         await Bun.sleep(rpc.method === "execute" ? executeDelay : 20);
       }
+      if (p?.message === "getNetworkInfo") {
+        return Response.json({ result: 200, response: { chainId: 1, forks: {
+          signatureDomain: { activated: false }, nonceEnforcement: { activated: false },
+        } } });
+      }
       if (p?.message === "getLastBlockNumber") {
         return Response.json({ result: 200, response: Math.floor((performance.now() - epoch) / 3000) });
       }

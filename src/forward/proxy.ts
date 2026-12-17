@@ -164,7 +164,7 @@ export async function forwardRequest(
 
   const headers = new Headers();
   headers.set("content-type", "application/json");
-  for (const name of credentials ? ["accept", "identity", "signature"] : ["accept"]) {
+  for (const name of credentials ? ["accept", "identity", "signature", "timestamp"] : ["accept"]) {
     const value = req.headers.get(name);
     if (value !== null) headers.set(name, value);
   }

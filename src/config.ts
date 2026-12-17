@@ -115,6 +115,7 @@ function envName(key: string) {
 
 function fromFlat(flat: Record<string, any>): Partial<Config> {
   const cfg: Partial<Config> = {};
+  if (flat.chainId !== undefined) cfg.chainId = flat.chainId;
   if (flat.expectedNodeKeys !== undefined) cfg.expectedNodeKeys = flat.expectedNodeKeys;
   if (flat.limits !== undefined) {
     if (!flat.limits || typeof flat.limits !== "object" || Array.isArray(flat.limits)) {
@@ -305,6 +306,9 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): Config {
     if (!Number.isSafeInteger(cfg.limits[key]) || cfg.limits[key] <= 0) {
       throw new Error(`Config error: limits.${key} must be a positive integer`);
     }
+  }
+  if (cfg.chainId !== undefined && (!Number.isSafeInteger(cfg.chainId) || cfg.chainId < 0)) {
+    throw new Error("Config error: chainId must be a nonnegative safe integer");
   }
   const refresh = cfg.probe.handshakeIntervalSec + cfg.probe.handshakeTimeoutMs / 1000;
   if (!Number.isFinite(refresh) || refresh <= 0) throw new Error("Invalid handshake timing");

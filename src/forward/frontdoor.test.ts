@@ -1,3 +1,4 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { transaction, confirmation, sdk } from "../../test/wallet.js";
 import type { RPCResponseWithValidityData, ValidityData } from "@kynesyslabs/demosdk/types";
 
@@ -27,6 +28,7 @@ afterEach(() => {
   for (const stop of cleanup.splice(0)) stop();
 });
 
+const legacy = { chainId: 1, signatureDomain: false, nonceEnforcement: false };
 const nodeKeys: Record<string, string> = { a: "aa", b: "bb", c: "cc", d: "dd", e: "ee" };
 
 function fixture(edit: (cfg: Config) => void = quiet, names = ["a", "b"], lookup?: Lookup) {
@@ -60,16 +62,25 @@ function fixture(edit: (cfg: Config) => void = quiet, names = ["a", "b"], lookup
           data?: { hash: string };
           params?: { message?: string; data: { hash?: string; response?: ValidityData } & Partial<ValidityData> }[];
         };
-        if (request.method === "execute" && authenticate.has(name) && !verifiedSigner(req.headers)) {
+        if (request.method === "execute" && authenticate.has(name) && !verifiedSigner(req.headers, legacy)) {
           return new Response(null, { status: 401 });
         }
         if (request.method === "execute" && latency.execute) await Bun.sleep(latency.execute);
         if (request.method !== "execute" && latency.read) await Bun.sleep(latency.read);
+        if (request.params?.[0]?.message === "getNetworkInfo") {
+          return Response.json({ result: 200, response: { chainId: "testnet" } });
+        }
+        if (request.params?.[0]?.message === "getNetworkParameters") {
+          return Response.json({ result: 200, response: { networkFee: 3, rpcFee: 1 } });
+        }
         if (request.params?.[0]?.message === "getAddressInfo") {
           return Response.json({ result: 200, response: { balance: "123" } });
         }
         if (request.params?.[0]?.message === "getAddressNonce") {
           return Response.json({ result: 200, response: { response: 7 } });
+        }
+        if (request.params?.[0]?.message === "getTransactionStatus") {
+          return Response.json({ result: 200, response: { hash: request.params[0].data.hash, state: "included", blockNumber: 7 } });
         }
         if (blocked.has(name)) await Bun.sleep(300);
         if (addressBlocked.has(name)) return new Response(null, { status: 429 });
@@ -90,7 +101,11 @@ function fixture(edit: (cfg: Config) => void = quiet, names = ["a", "b"], lookup
     return { name, url: node.url.origin, tags: [], weight: 1 };
   });
   store.updateEndpoints(endpoints);
-  for (const ep of endpoints) store.setHealth(ep.url, 1, true, false);
+  for (const ep of endpoints) {
+    store.getByUrl(ep.url)!.lastHandshake = { kind: "handshake", success: true, networkInfo: legacy,
+      peerIdentity: nodeKeys[ep.name]!, timestamp: Date.now(), latencyMs: 1, blockNumber: 1, failure: "ok" };
+    store.setHealth(ep.url, 1, true, false);
+  }
   const { server, forwardMetrics } = createServer(cfg, store, new ProbeScheduler(store, cfg, logger), new Scorer(cfg), logger, { lookup });
   cleanup.push(() => server.stop(true));
   const post =(body: unknown, ip = "192.0.2.1") => fetch(server.url + "rpc/", {
@@ -299,13 +314,33 @@ test("only successful handshakes teach the proxy a hex node identity", async () 
   expect(f.hits).toEqual(["b"]);
 });
 
-test("SDK Demos.call confirms and broadcasts the unchanged reply", async () => {
+test("signing metadata uses ordinary reads and keeps the nodeCall restrictions", async () => {
+  const f = fixture();
+  for (const message of ["getNetworkInfo", "getNetworkParameters"]) {
+    const body = { method: "nodeCall", params: [{ message, extra: "" }] };
+    expect(classify(await Response.json(body).arrayBuffer())).toEqual({
+      kind: "read", wallet: false, bulk: false, height: false, nonce: false,
+    });
+    expect((await f.post(body)).status).toBe(200);
+    expect((await f.post({ ...body, params: [{ message, extra: "confirmTx" }] })).status).toBe(403);
+  }
+  const denied = await f.post({ method: "nodeCall", params: [{ message: "getValidatorInfo" }] });
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({ error: { code: -32601 } });
+  expect(f.hits).toHaveLength(2);
+});
+
+test("SDK reads signing metadata and nonce, confirms and broadcasts the unchanged reply", async () => {
   const f = fixture();
   const client = await sdk(f.url);
+  expect(await client.nodeCall("getNetworkInfo")).toEqual({ chainId: "testnet" });
+  expect(await client.nodeCall("getNetworkParameters")).toEqual({ networkFee: 3, rpcFee: 1 });
+  expect(await client.getAddressNonce("aa")).toBe(7);
   const reply = await client.call("execute", "", transaction("sdk"), "confirmTx") as RPCResponseWithValidityData;
   expect(reply.response.data.valid).toBe(true);
   expect((await client.call("execute", "", reply, "broadcastTx")).result).toBe(200);
-  expect(f.hits).toEqual([f.hits[0]!, f.hits[0]!]);
+  expect(f.hits).toHaveLength(5);
+  expect(f.hits[4]).toBe(f.hits[3]);
 }, 15000);
 
 test("direct validity data and wrapped replies normalize prefixed keys", async () => {
@@ -1705,6 +1740,23 @@ test("every SDK wallet and token read helper posts to the configured root", asyn
   expect(f.received.every(r => r.method === "POST" && new URL(r.url).pathname === "/")).toBe(true);
 });
 
+test("SDK transaction status polls use the ordinary read pool", async () => {
+  const { Demos } = await import("@kynesyslabs/demosdk/websdk");
+  const f = fixture(c => { c.readPool = ["a"]; c.executePool = ["b"]; });
+  const d = new Demos();
+  await d.connect(f.url.toString());
+  const hash = "ab".repeat(32);
+  // SDK 2.11.6 predates broadcastAndWait. Send its poll through the same call API.
+  expect(await d.call("nodeCall", "getTransactionStatus", { hash })).toEqual({ hash, state: "included", blockNumber: 7 });
+  const param = { type: "nodeCall", message: "getTransactionStatus", data: { hash }, extra: "" };
+  const poll = { method: "nodeCall", params: [param] };
+  expect(classify(await Response.json(poll).arrayBuffer())).toEqual({
+    kind: "read", wallet: false, bulk: false, height: false, nonce: false,
+  });
+  expect((await f.post({ ...poll, params: [{ ...param, extra: "broadcastTx" }] })).status).toBe(403);
+  expect(f.hits).toEqual(["a"]);
+});
+
 test("only wallet envelopes, paths and verbs are accepted", async () => {
   const f = fixture();
   for (const method of ["consensus_routine", "hello_peer", "mempool", "gcr_routine", "sync", "peerlist"]) {
@@ -1712,7 +1764,7 @@ test("only wallet envelopes, paths and verbs are accepted", async () => {
     expect(r.status).toBe(403);
     expect(await r.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32601 } });
   }
-  for (const message of ["getPeerlist", "getPeerIdentity", "getMempool", "sync", "getTweet", ""]) {
+  for (const message of ["getPeerlist", "getPeerIdentity", "getValidators", "getMempool", "sync", "getTweet", ""]) {
     expect((await f.post({ method: "nodeCall", params: [{ message }] })).status).toBe(403);
   }
   expect((await f.post(tx("unknown", "a"))).status).toBe(403);
@@ -1943,6 +1995,95 @@ test("client refusals leave the destination available to other wallets", async (
   f.addressBlocked.clear();
   expect((await f.post(readCall, "203.0.113.1")).status).toBe(200);
   expect(f.hits).toHaveLength(3);
+});
+
+function launchWallet(url: URL) {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const key = "0x" + publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("hex");
+  const identity = "ed25519:" + key;
+  const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+  const proof = (text: string) => "0x" + sign(null, Buffer.from(text), privateKey).toString("hex");
+  const login = (timestamp = String(Date.now())) =>
+    ({ identity, timestamp, signature: proof(sha256(identity + ":" + timestamp)) });
+  const bare = { identity, signature: proof(key) };
+  const submit = async (body: unknown, headers: Record<string, string> = login()) => {
+    const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+    return await res.json() as RPCResponseWithValidityData;
+  };
+  let nonce = 0;
+  const confirm = (chain: number | null = 42, data = transaction("")) => {
+    data.content.from_ed25519_address = key;
+    data.content.nonce = ++nonce;
+    data.hash = sha256(JSON.stringify(data.content));
+    data.signature = { type: "ed25519", data: proof(chain === null ? data.hash : `demos-tx:v1:${chain}:${data.hash}`) };
+    return { method: "execute", params: [{ extra: "confirmTx", data }] };
+  };
+  return { login, bare, submit, confirm };
+}
+
+const launch = { chainId: 42, signatureDomain: true, nonceEnforcement: true };
+
+test("launch SDK login reaches confirm, broadcast, nonce and DAHR and spends only its signer's credits", async () => {
+  const f = fixture(quiet, ["a"], async () => ["93.184.216.34"]);
+  f.store.getAll()[0]!.lastHandshake!.networkInfo = launch;
+  const w = launchWallet(f.url);
+  const headers = w.login();
+  const proof = await w.submit(w.confirm(), headers);
+  expect(proof.result).toBe(200);
+  expect((await w.submit(broadcast(proof), headers)).result).toBe(200);
+  expect((await w.submit({ method: "nodeCall", params: [{ message: "getAddressNonce" }] }, headers)).result).toBe(200);
+  const web2 = web2Confirm("https://public.example/", "").params[0]!.data;
+  expect((await w.submit(w.confirm(42, web2), headers)).result).toBe(200);
+  expect(f.received).toHaveLength(4);
+  for (const req of f.received) {
+    for (const [name, value] of Object.entries(headers)) expect(req.headers.get(name)).toBe(value);
+  }
+  expect((await w.submit(w.confirm())).result).toBe(200);
+  expect((await w.submit(w.confirm())).result).toBe(429);
+  const other = launchWallet(f.url);
+  expect((await other.submit(other.confirm())).result).toBe(200);
+});
+
+test("launch confirms reject wrong domains, bare login and stale, future or malformed timestamps", async () => {
+  const f = fixture(quiet, ["a"]);
+  f.store.getAll()[0]!.lastHandshake!.networkInfo = launch;
+  const w = launchWallet(f.url);
+  for (const chain of [null, 43]) expect((await w.submit(w.confirm(chain))).result).toBe(401);
+  const now = Date.now();
+  for (const headers of [w.bare, { ...w.bare, timestamp: String(now) },
+    w.login(String(now - 301000)), w.login(String(now + 301000)), w.login(now + ".0")]) {
+    expect((await w.submit(w.confirm(), headers)).result).toBe(401);
+  }
+  expect(f.hits).toHaveLength(0);
+  await w.submit(readCall, w.login(String(now - 301000)));
+  for (const name of ["identity", "signature", "timestamp"]) expect(f.received[0]!.headers.has(name)).toBe(false);
+  expect((await w.submit(w.confirm(), w.login(String(now + 10000)))).result).toBe(200);
+});
+
+test("unknown network or null chain forwards without signer credit until agreement", async () => {
+  const f = fixture(quiet, ["a"]);
+  const hs = f.store.getAll()[0]!.lastHandshake!;
+  const w = launchWallet(f.url);
+  for (const info of [undefined, { ...launch, chainId: null }]) {
+    hs.networkInfo = info;
+    for (let i = 0; i < 4; i++) expect((await w.submit(w.confirm())).result).toBe(200);
+  }
+  hs.networkInfo = launch;
+  for (let i = 0; i < 3; i++) expect((await w.submit(w.confirm())).result).toBe(200);
+  expect((await w.submit(w.confirm())).result).toBe(429);
+});
+
+test("chainId override leaves both fork gates independent", async () => {
+  const f = fixture(c => { c.chainId = 42; }, ["a"]);
+  const hs = f.store.getAll()[0]!.lastHandshake!;
+  const w = launchWallet(f.url);
+  hs.networkInfo = { ...launch, nonceEnforcement: false, chainId: 7 };
+  expect((await w.submit(w.confirm(), w.bare)).result).toBe(200);
+  expect((await w.submit(w.confirm(7))).result).toBe(401);
+  hs.networkInfo = { ...launch, signatureDomain: false };
+  expect((await w.submit(w.confirm(null))).result).toBe(200);
+  expect((await w.submit(w.confirm())).result).toBe(401);
+  expect((await w.submit(w.confirm(null), w.bare)).result).toBe(401);
 });
 
 test("signed confirms require the matching sender, content hash and transaction signature", async () => {

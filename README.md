@@ -60,6 +60,7 @@ Config file: `omnipoint.config.json` (or `.toml`) in CWD, or pass `--config path
 
 | Config Key | Env Var | Default | Description |
 |---|---|---|---|
+| `chainId` | — | learned | Optional nonnegative integer overriding the validator chain ID for local signature verification. Fork activation still comes from validators. |
 | `source.url` | `OMNIPOINT_SOURCE_URL` | — (required) | Where to fetch the RPC list from |
 | `source.targetValidators` | — | `20` | Healthy validators needed in each pool for the capacity target (1–256) |
 | `source.refreshIntervalSec` | `OMNIPOINT_SOURCE_REFRESH_SEC` | `600` | How often to re-fetch the list |
@@ -154,16 +155,28 @@ before sending a read or confirm. A broadcast cannot change destination.
 If no eligible quota remains, expect a local 429. Retry after the
 indicated minimum delay. A stalled block can require a longer wait.
 
-Every confirm uses address capacity. For Ed25519, OmniPoint verifies the
-SDK header proof, sender, SHA-256 content hash and signature over that
-hash. Each verified signer at that address can use three confirms per
-validator in eight seconds. Advancing block observations can release
-that gateway allowance earlier. The address and identity-type block
-limits above still require chain progress. SDK 2.11.6 builds the proofs
-in `build/websdk/demosclass.js` lines 429–440 and 617–631. This version
-supports the SDK's static identity and signature pair. Recheck support
-before deploying a validator that requires timestamp, body or audience
-binding. Falcon and ML-DSA confirms use ordinary address capacity and
+Every confirm uses address capacity. During each full handshake, OmniPoint
+calls `getNetworkInfo` directly on the validator. A strict majority of
+healthy, non-stale validators must agree on the chain ID and the activation
+of `signatureDomain` and `nonceEnforcement`. The optional top-level
+`chainId` replaces the reported ID when comparing answers. Wallet calls
+cannot change these settings. Without agreement or a known chain ID,
+OmniPoint forwards confirms without signer credit and leaves transaction
+verification to the validator.
+
+For Ed25519, OmniPoint checks the sender and SHA-256 content hash. With
+`signatureDomain` active the transaction signs the UTF-8 bytes of
+`demos-tx:v1:<chainId>:<hash>`. Before activation it signs the hash text.
+The login proof signs the SHA-256 hex digest of the exact `identity` header,
+a colon and the `timestamp` header. The timestamp must be decimal Unix
+milliseconds within five minutes of the gateway clock. OmniPoint checks
+freshness on every request. It accepts a bare public key login without a
+timestamp only when validators report `nonceEnforcement` inactive.
+
+Each verified signer at that address can use three confirms per validator
+in eight seconds. Advancing block observations can release that gateway
+allowance earlier. The address and identity-type block limits above still
+require chain progress. Falcon and ML-DSA confirms use ordinary address capacity and
 require a validator that accounts for clients individually.
 Anonymous confirms have no wallet attribution. Nodes must validate
 transactions and reject replays. The node identity-type check concerns
@@ -520,7 +533,7 @@ objects with uncompressed UTF-8 bodies. Unsupported content codings and
 charsets return 415. JSON batches return 400. Use exactly one object in `params`.
 Conflicting routing fields and missing transaction hashes return 400.
 
-### Wallet allowlist (Demos SDK 2.11.6)
+### Wallet allowlist (Demos SDK)
 
 Set the SDK URL to `/`, `/rpc` or `/rpc/`. `Demos.connect` checks that URL
 with a local GET. Only POSTs can reach the configured upstream root.
@@ -531,6 +544,8 @@ JSON-RPC error with HTTP 403. Other verbs return 405.
 |---|---|---|
 | `execute` | `extra: confirmTx` | `DemosTransactions.confirm` |
 | `execute` | `extra: broadcastTx` | `DemosTransactions.broadcast` |
+| `nodeCall` | `message: getNetworkInfo` | `Demos.getNetworkInfo` (fork status for signing) |
+| `nodeCall` | `message: getNetworkParameters` | `Demos.getNetworkParameters` (transaction fees) |
 | `nodeCall` | `message: getAddressNonce` | `Demos.getAddressNonce` |
 | `nodeCall` | `message: getAddressInfo` | `Demos.getAddressInfo` (balance) |
 | `nodeCall` | `message: getLastBlockNumber` | `Demos.getLastBlockNumber` |
@@ -539,6 +554,7 @@ JSON-RPC error with HTTP 403. Other verbs return 405.
 | `nodeCall` | `message: getBlockByNumber` | `Demos.getBlockByNumber` |
 | `nodeCall` | `message: getBlockByHash` | `Demos.getBlockByHash` |
 | `nodeCall` | `message: getTxByHash` | `Demos.getTxByHash` |
+| `nodeCall` | `message: getTransactionStatus` | `Demos.broadcastAndWait` (polls for inclusion with `data: { hash }`) |
 | `nodeCall` | `message: getTransactionHistory` | `Demos.getTransactionHistory` |
 | `nodeCall` | `message: getTransactions` | `Demos.getTransactions`, `Demos.getAllTxs` |
 | `nodeCall` | `message: token.getToken` | `DemosTokens.getToken` |
@@ -663,8 +679,9 @@ Neither confirms nor broadcasts retry after dispatch. Transport failures and ups
 return 502.
 
 Upstream requests use a fixed POST path, JSON content type and identity
-content coding for replies. Only `Accept`, `identity` and `signature`
-can be copied from the caller. Reads and broadcasts retain credentials
+content coding for replies. Only `Accept` and forwarded credentials
+(`identity`, `signature` and any accompanying `timestamp`) can be copied
+from the caller. Reads and broadcasts retain credentials
 only after successful Ed25519 header verification. OmniPoint sets `X-Forwarded-For` itself.
 Bun may normalize absolute-form HTTP targets before dispatch. To reject that
 wire syntax itself, enforce origin-form requests at the front proxy.
@@ -713,7 +730,8 @@ R × 700/V forwarded POSTs/s per validator at full instance refill,
 plus bursts and control calls. Four instances give about 187/s each at
 15 validators and 28/s at 100. Reserve extra for unequal health, retries,
 broadcast affinity and failover. Each instance normally pings every two
-seconds, handshakes every 300 s and sends up to two discovery POSTs
+seconds, handshakes every 300 s (normally two POSTs and one GET per
+validator) and sends up to two discovery POSTs
 and one directory GET per selected seed per poll. Regional counters are independent.
 A client moving between instances can exceed its combined node quota.
 

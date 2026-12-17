@@ -1,4 +1,5 @@
 import { createHash, createPublicKey, verify } from "node:crypto";
+import type { EndpointState, NetworkInfo } from "../types.js";
 
 // Per validator, independent of the short-lived admission LRU. A token bucket
 // permits at most burst + rate * duration in ANY window of that duration.
@@ -66,26 +67,56 @@ class Blocks {
   }
 }
 
-// SDK 2.11.6 signs the exact public key text, including its 0x prefix.
-// This static proof is replayable. Even a verified key can only subdivide
-// the originating address's allowance. Authentication stays with the node.
+// Require a strict majority of the healthy, current roster on the whole
+// tuple. Missing answers count towards the quorum, never as inactive forks.
+export function agreedNetworkInfo(states: EndpointState[], override?: number): NetworkInfo | undefined {
+  let healthy = 0;
+  const votes = new Map<string, number>();
+  let best = 0;
+  let agreed: NetworkInfo | undefined;
+  for (const state of states) {
+    if (!state.healthy || state.stale) continue;
+    healthy++;
+    const info = state.lastHandshake?.networkInfo;
+    if (!info || !state.lastHandshake?.success) continue;
+    const chainId = override ?? info.chainId;
+    const key = `${chainId}:${info.signatureDomain}:${info.nonceEnforcement}`;
+    const count = (votes.get(key) ?? 0) + 1;
+    votes.set(key, count);
+    if (count > best) {
+      best = count;
+      agreed = { ...info, chainId };
+    }
+  }
+  return best > healthy / 2 ? agreed : undefined;
+}
+
+// A verified key only subdivides the originating address's allowance.
+// Authentication and replay protection stay with the node.
 type SignedTransaction = {
   hash?: string;
   signature?: { type?: string; data?: string };
   content?: { from_ed25519_address?: string };
 };
 
-export function verifiedSigner(headers: Headers, transaction?: SignedTransaction) {
+export function verifiedSigner(headers: Headers, info?: NetworkInfo, transaction?: SignedTransaction) {
   const identity = /^ed25519:((?:0x)?([a-f0-9]{64}))$/i.exec(headers.get("identity") ?? "");
   const signature = /^(?:0x)?([a-f0-9]{128})$/i.exec(headers.get("signature") ?? "");
   if (!identity || !signature) return;
+  const timestamp = headers.get("timestamp");
+  let message = identity[1]!;
+  if (timestamp !== null) {
+    if (!/^[0-9]{1,16}$/.test(timestamp) || Math.abs(Date.now() - Number(timestamp)) > 300_000) return;
+    message = createHash("sha256").update(identity[0] + ":" + timestamp).digest("hex");
+  } else if (info?.nonceEnforcement !== false) return;
   const key = identity[2]!.toLowerCase();
   const publicKey = createPublicKey({
     format: "der", type: "spki",
     key: Buffer.from("302a300506032b6570032100" + key, "hex"),
   });
-  if (!verify(null, Buffer.from(identity[1]!), publicKey, Buffer.from(signature[1]!, "hex"))) return;
+  if (!verify(null, Buffer.from(message), publicKey, Buffer.from(signature[1]!, "hex"))) return;
   if (!transaction) return key;
+  if (info?.chainId == null) return;
   const { signature: proof, hash, content } = transaction;
   if (typeof content?.from_ed25519_address !== "string" ||
       content.from_ed25519_address.toLowerCase().replace(/^0x/, "") !== key ||
@@ -93,7 +124,8 @@ export function verifiedSigner(headers: Headers, transaction?: SignedTransaction
       typeof hash !== "string" || hash.length !== 64) return;
   const bytes = /^(?:0x)?([a-f0-9]{128})$/i.exec(proof.data);
   if (!bytes || createHash("sha256").update(JSON.stringify(content)).digest("hex") !== hash) return;
-  if (verify(null, Buffer.from(hash), publicKey, Buffer.from(bytes[1]!, "hex"))) return key;
+  const preimage = info.signatureDomain ? `demos-tx:v1:${info.chainId}:${hash}` : hash;
+  if (verify(null, Buffer.from(preimage), publicKey, Buffer.from(bytes[1]!, "hex"))) return key;
 }
 
 export class ValidatorLimits {

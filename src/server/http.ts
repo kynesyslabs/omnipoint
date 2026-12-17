@@ -1,4 +1,4 @@
-import { verifiedSigner } from "../forward/validator.js";
+import { agreedNetworkInfo, verifiedSigner } from "../forward/validator.js";
 import { timingSafeEqual, createHash } from "node:crypto";
 import type { Config, EndpointState } from "../types.js";
 import type { EndpointStore } from "../store/endpointStore.js";
@@ -415,7 +415,8 @@ export function createServer(
             : "Web2 request host could not be resolved", -32600);
         }
 
-        let endpoints = candidates(store.getAll(), rpc.kind === "execute");
+        const roster = store.getAll();
+        let endpoints = candidates(roster, rpc.kind === "execute");
         // Only a validator with individual client attribution may check
         // credentials that this gateway cannot verify itself.
         if (pqc && endpoints.length) {
@@ -435,9 +436,19 @@ export function createServer(
             refuse(409, "Unknown or expired confirming node key. Confirm again.");
         }
         const operation = rpc.kind === "read" ? (rpc.nonce ? "nonce" : "read") : rpc.broadcast ? "broadcast" : "confirm";
-        const signer = verifiedSigner(req.headers, confirm ? rpc.transaction : undefined);
-        if (operation === "confirm" && (req.headers.has("identity") || req.headers.has("signature")) && !signer && !pqc) {
-          return refuse(401, "Invalid confirmation credentials or signed transaction");
+        let signer: string | undefined;
+        let credentials = pqc;
+        if (!pqc && (req.headers.has("identity") || req.headers.has("signature"))) {
+          const info = agreedNetworkInfo(roster, config.chainId);
+          // During bootstrap a fresh login can travel to the node, but
+          // only a fully verified transaction may spend signer credit.
+          const checkTx = confirm && info?.chainId != null;
+          const key = verifiedSigner(req.headers, info, checkTx ? rpc.transaction : undefined);
+          if (checkTx && (!key || !rpc.transaction)) {
+            return refuse(401, "Invalid confirmation credentials or signed transaction");
+          }
+          credentials = !!key;
+          if (checkTx) signer = key;
         }
         let attempt = 0;
         const maxRetries = config.forward.maxRetries;
@@ -486,7 +497,7 @@ export function createServer(
           const retry = canRetry && strategy(endpoints, config.forward.allowStale, 0);
           const start = Date.now();
           try {
-            const upstream = await forwardRequest(req, ep, path, ip, body, !!signer || pqc, rpc.kind === "execute");
+            const upstream = await forwardRequest(req, ep, path, ip, body, credentials, rpc.kind === "execute");
             const latency = Date.now() - start;
             if (store.getByUrl(ep.url) === state) {
               forwardMetrics.total.set(ep.name, (forwardMetrics.total.get(ep.name) ?? 0) + 1);

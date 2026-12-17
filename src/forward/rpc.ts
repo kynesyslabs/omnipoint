@@ -1,8 +1,9 @@
 import type { Limits } from "../types.js";
 
 const walletReads = new Set([
+  "getNetworkInfo", "getNetworkParameters",
   "getAddressNonce", "getAddressInfo", "getLastBlockNumber", "getLastBlockHash",
-  "getBlockByNumber", "getBlockByHash", "getBlocks", "getTxByHash",
+  "getBlockByNumber", "getBlockByHash", "getBlocks", "getTxByHash", "getTransactionStatus",
   "getTransactionHistory", "getTransactions", "token.getToken", "token.getBalance",
   "token.getAllowance", "token.getTokensOf", "token.callView",
 ]);
