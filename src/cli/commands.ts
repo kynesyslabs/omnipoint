@@ -24,34 +24,11 @@ function makeLogger(level: string) {
 
 export async function serveCommand(config: Config) {
   const logger = makeLogger(config.logLevel);
-  const store = new EndpointStore(config.probe.windowSize);
+  const store = new EndpointStore(config.probe.windowSize, config.limits, config.expectedNodeKeys);
   const scheduler = new ProbeScheduler(store, config, logger);
   const scorer = new Scorer(config);
 
-  // Initial fetch
-  try {
-    const endpoints = await fetchSource(config.source.url);
-    store.updateEndpoints(endpoints);
-    logger.info(`Loaded ${endpoints.length} endpoints from ${config.source.url}`);
-  } catch (err: any) {
-    logger.error(`Initial source fetch failed: ${err.message}`);
-    store.setSourceError(err.message);
-  }
-
-  // Periodic source refresh
-  let sourceTimer: ReturnType<typeof setInterval> | null = null;
-  async function refreshSource() {
-    try {
-      const endpoints = await fetchSource(config.source.url);
-      store.updateEndpoints(endpoints);
-      store.setSourceError(null);
-      logger.info(`Refreshed source: ${endpoints.length} endpoints`);
-    } catch (err: any) {
-      logger.error(`Source refresh failed: ${err.message}`);
-      store.setSourceError(err.message);
-    }
-  }
-  sourceTimer = setInterval(refreshSource, config.source.refreshIntervalSec * 1000);
+  await scheduler.discover();
 
   // Periodic scoring
   const scoreTimer = setInterval(() => scorer.recalculate(store), 5000);
@@ -77,20 +54,7 @@ export async function serveCommand(config: Config) {
   const { server } = createServer(config, store, scheduler, scorer, logger);
   logger.info(`OmniPoint listening on http://${config.server.host}:${config.server.port}`);
 
-  // Restore snapshot on startup if present
-  if (config.persist.snapshotPath) {
-    const { existsSync, readFileSync } = await import("fs");
-    if (existsSync(config.persist.snapshotPath)) {
-      try {
-        const snap = JSON.parse(readFileSync(config.persist.snapshotPath, "utf-8"));
-        store.restore(snap);
-        logger.info("Restored snapshot from disk");
-      } catch (err: any) {
-        logger.error(`Restore failed: ${err.message}`);
-      }
-    }
-  }
-
+  // Snapshots are diagnostic only. Never restore eligibility before live probes.
   // Keep process alive
   await new Promise(() => {});
 }
@@ -113,7 +77,7 @@ function formatTable(rows: string[][]): string {
 
 export async function probeCommand(config: Config) {
   const logger = makeLogger(config.logLevel);
-  const store = new EndpointStore(config.probe.windowSize);
+  const store = new EndpointStore(config.probe.windowSize, config.limits, config.expectedNodeKeys);
 
   try {
     const endpoints = await fetchSource(config.source.url);
@@ -166,7 +130,7 @@ export async function listCommand(config: Config) {
 
 export async function watchCommand(config: Config) {
   const logger = makeLogger(config.logLevel);
-  const store = new EndpointStore(config.probe.windowSize);
+  const store = new EndpointStore(config.probe.windowSize, config.limits, config.expectedNodeKeys);
   const scheduler = new ProbeScheduler(store, config, logger);
   const scorer = new Scorer(config);
 
@@ -216,7 +180,7 @@ export async function watchCommand(config: Config) {
 }
 
 export async function bestCommand(config: Config) {
-  const store = new EndpointStore(config.probe.windowSize);
+  const store = new EndpointStore(config.probe.windowSize, config.limits, config.expectedNodeKeys);
 
   try {
     const endpoints = await fetchSource(config.source.url);

@@ -8,7 +8,7 @@ export class Scorer {
   private latencyNormalizer: number;
   private maxBlockLag: number;
 
-  constructor(config: Config) {
+  constructor(private config: Config) {
     this.wHandshake = 0.5;
     this.wPing = 0.4;
     this.wLatency = 0.1;
@@ -20,8 +20,12 @@ export class Scorer {
     const all = store.getAll();
 
     // Find max block across all endpoints from their most recent ping or handshake
+    const { minPingRatio = 0.9, pingIntervalSec, pingTimeoutMs } = this.config.probe;
+    const cutoff = Date.now() - 3 * pingIntervalSec * 1000 - pingTimeoutMs;
     let maxBlock = 0;
     for (const state of all) {
+      if (!state.lastHandshake?.success || !state.lastPing?.reachable || state.lastPing.timestamp < cutoff ||
+          state.rechecking || store.affinity.disputedUrl(state.endpoint.url)) continue;
       const pingBlock = state.lastPing?.blockNumber ?? 0;
       const hsBlock = state.lastHandshake?.blockNumber ?? 0;
       const block = Math.max(pingBlock, hsBlock);
@@ -65,7 +69,9 @@ export class Scorer {
         stale = true;
       }
 
-      const healthy = handshakeOk && pingSuccessRatio >= 0.7;
+      const healthy = handshakeOk && !!state.lastPing?.reachable && state.lastPing.timestamp >= cutoff &&
+        pingSuccessRatio >= minPingRatio &&
+        !store.affinity.disputedUrl(state.endpoint.url);
 
       store.setHealth(state.endpoint.url, score, healthy, stale);
     }

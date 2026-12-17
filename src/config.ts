@@ -2,21 +2,57 @@ import { readFileSync, existsSync } from "fs";
 import { resolve } from "path";
 import type { Config, ForwardStrategy } from "./types.js";
 
+import { parseRPList } from "./source/fetcher.js";
+import { nodeKey } from "./forward/rpc.js";
+import { normalizeIp } from "./forward/client.js";
+
 const DEFAULTS: Config = {
+  expectedNodeKeys: {},
+  trustForwardedFor: [],
+  ownAddresses: [],
+  readPool: [],
+  executePool: [],
+  limits: {
+    maxBodyBytes: 1048576,
+    maxReadBodyBytes: 16384,
+    clientReadReplyBps: 4194304,
+    globalReadReplyBps: 67108864,
+    maxReplyBytes: 8388608,
+    maxExecuteReplyBytes: 1048576,
+    clientReplyBytes: 37748736,
+    globalReplyBytes: 486539264,
+    maxClients: 10000,
+    clientConcurrency: 8,
+    globalConcurrency: 640,
+    clientReadRps: 64,
+    clientReadBps: 2097152,
+    globalReadRps: 500,
+    globalReadBps: 33554432,
+    clientExecuteRps: 50,
+    clientExecuteBps: 1048576,
+    globalExecuteRps: 200,
+    globalExecuteBps: 16777216,
+    affinityTtlSec: 360,
+    maxAffinities: 20000,
+  },
   source: {
     url: "",
     refreshIntervalSec: 600,
+    chain: true,
+    targetValidators: 20,
   },
   probe: {
-    pingIntervalSec: 60,
+    pingIntervalSec: 2,
     handshakeIntervalSec: 300,
     pingTimeoutMs: 5000,
     handshakeTimeoutMs: 10000,
     windowSize: 20,
     maxBlockLag: 5,
+    maxLatencyMs: 500,
+    minPingRatio: 0.9,
   },
   forward: {
-    strategy: "best",
+    strategy: "round_robin",
     maxRetries: 2,
     allowStale: false,
   },
@@ -70,27 +106,53 @@ function loadConfigFile(path: string): Partial<Config> {
   return fromFlat(JSON.parse(raw));
 }
 
+const lists = ["trustForwardedFor", "ownAddresses", "readPool", "executePool"] as const;
+const limitKeys = Object.keys(DEFAULTS.limits) as (keyof Config["limits"])[];
+
+function envName(key: string) {
+  return "OMNIPOINT_" + key.replace(/[A-Z]/g, "_$&").toUpperCase();
+}
+
 function fromFlat(flat: Record<string, any>): Partial<Config> {
   const cfg: Partial<Config> = {};
+  if (flat.expectedNodeKeys !== undefined) cfg.expectedNodeKeys = flat.expectedNodeKeys;
+  if (flat.limits !== undefined) {
+    if (!flat.limits || typeof flat.limits !== "object" || Array.isArray(flat.limits)) {
+      throw new Error("Config error: limits must be an object");
+    }
+    cfg.limits = flat.limits;
+  }
+  for (const key of lists) {
+    if (flat[key] !== undefined) {
+      cfg[key] = typeof flat[key] === "string" && flat[key].startsWith("[")
+        ? JSON.parse(flat[key]) : flat[key];
+    }
+  }
   if (flat.source || flat.source_url !== undefined) {
     cfg.source = {
+      chain: flat.source?.chain ?? true,
+      targetValidators: flat.source?.targetValidators ?? 20,
       url: flat.source?.url ?? flat.source_url ?? "",
       refreshIntervalSec: flat.source?.refreshIntervalSec ?? flat.source_refreshIntervalSec ?? 600,
     };
   }
   if (flat.probe) {
     cfg.probe = {
-      pingIntervalSec: flat.probe.pingIntervalSec ?? 60,
+      pingIntervalSec: flat.probe.pingIntervalSec ?? 2,
       handshakeIntervalSec: flat.probe.handshakeIntervalSec ?? 300,
       pingTimeoutMs: flat.probe.pingTimeoutMs ?? 5000,
       handshakeTimeoutMs: flat.probe.handshakeTimeoutMs ?? 10000,
       windowSize: flat.probe.windowSize ?? 20,
+      minPingRatio: flat.probe.minPingRatio ?? 0.9,
+      maxLatencyMs: flat.probe.maxLatencyMs ?? 500,
       maxBlockLag: flat.probe.maxBlockLag ?? 5,
     };
   }
   if (flat.forward) {
     cfg.forward = {
-      strategy: (flat.forward.strategy as ForwardStrategy) ?? "best",
+      sharedAddress: flat.forward.sharedAddress ?? false,
+      sharedAddressUrls: flat.forward.sharedAddressUrls ?? [],
+      strategy: (flat.forward.strategy as ForwardStrategy) ?? "round_robin",
       maxRetries: flat.forward.maxRetries ?? 2,
       allowStale: flat.forward.allowStale ?? false,
     };
@@ -118,6 +180,17 @@ function fromFlat(flat: Record<string, any>): Partial<Config> {
 function fromEnv(): Partial<Config> {
   const e = process.env;
   const cfg: Partial<Config> = {};
+  for (const key of limitKeys) {
+    const value = e[envName(key)];
+    if (value !== undefined) {
+      cfg.limits ??= {} as Config["limits"];
+      cfg.limits[key] = Number(value);
+    }
+  }
+  for (const key of lists) {
+    const value = e[envName(key)];
+    if (value !== undefined) cfg[key] = value.trim() ? value.split(",").map(v => v.trim()) : [];
+  }
   if (e.OMNIPOINT_SOURCE_URL) {
     cfg.source = { url: e.OMNIPOINT_SOURCE_URL, refreshIntervalSec: Number(e.OMNIPOINT_SOURCE_REFRESH_SEC ?? 600) };
   } else if (e.OMNIPOINT_SOURCE_REFRESH_SEC) {
@@ -132,7 +205,7 @@ function fromEnv(): Partial<Config> {
     e.OMNIPOINT_MAX_BLOCK_LAG
   ) {
     cfg.probe = {
-      pingIntervalSec: Number(e.OMNIPOINT_PING_SEC ?? 60),
+      pingIntervalSec: Number(e.OMNIPOINT_PING_SEC ?? 2),
       handshakeIntervalSec: Number(e.OMNIPOINT_HANDSHAKE_SEC ?? 300),
       pingTimeoutMs: Number(e.OMNIPOINT_PING_TIMEOUT_MS ?? 5000),
       handshakeTimeoutMs: Number(e.OMNIPOINT_HANDSHAKE_TIMEOUT_MS ?? 10000),
@@ -142,7 +215,7 @@ function fromEnv(): Partial<Config> {
   }
   if (e.OMNIPOINT_STRATEGY || e.OMNIPOINT_MAX_RETRIES || e.OMNIPOINT_ALLOW_STALE) {
     cfg.forward = {
-      strategy: (e.OMNIPOINT_STRATEGY as ForwardStrategy) ?? "best",
+      strategy: (e.OMNIPOINT_STRATEGY as ForwardStrategy) ?? "round_robin",
       maxRetries: Number(e.OMNIPOINT_MAX_RETRIES ?? 2),
       allowStale: e.OMNIPOINT_ALLOW_STALE === "true",
     };
@@ -203,6 +276,7 @@ function merge(base: Config, ...partials: Partial<Config>[]): Config {
     result = {
       ...result,
       ...p,
+      limits: { ...result.limits, ...p.limits },
       source: { ...result.source, ...p.source },
       probe: { ...result.probe, ...p.probe },
       forward: { ...result.forward, ...p.forward },
@@ -227,9 +301,57 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): Config {
 
   const cfg = merge(DEFAULTS, fileCfg, envCfg, cliCfg);
 
+  for (const key of limitKeys) {
+    if (!Number.isSafeInteger(cfg.limits[key]) || cfg.limits[key] <= 0) {
+      throw new Error(`Config error: limits.${key} must be a positive integer`);
+    }
+  }
+  const refresh = cfg.probe.handshakeIntervalSec + cfg.probe.handshakeTimeoutMs / 1000;
+  if (!Number.isFinite(refresh) || refresh <= 0) throw new Error("Invalid handshake timing");
+  cfg.limits.affinityTtlSec = Math.max(cfg.limits.affinityTtlSec, Math.ceil(refresh));
+  for (const key of lists) {
+    if (!Array.isArray(cfg[key]) || cfg[key].some(v => typeof v !== "string" || !v.trim())) {
+      throw new Error(`Config error: ${key} must be a list of nonempty strings`);
+    }
+  }
+  const shared = cfg.forward.sharedAddressUrls ?? [];
+  if (!Array.isArray(shared) || shared.some(value => typeof value !== "string")) {
+    throw new Error("Config error: forward.sharedAddressUrls must be a list of URLs");
+  }
+  cfg.forward.sharedAddressUrls = parseRPList(shared).map(ep => ep.url);
+  const pins = cfg.expectedNodeKeys;
+  if (!pins || typeof pins !== "object" || Array.isArray(pins)) {
+    throw new Error("Config error: expectedNodeKeys must map endpoint URLs to hex identities");
+  }
+  const keys = new Set<string>();
+  for (const [url, raw] of Object.entries(pins)) {
+    const key = nodeKey(raw);
+    if (!key || !/^https?:\/\//i.test(url) || !URL.canParse(url) || keys.has(key)) {
+      throw new Error("Config error: expectedNodeKeys requires HTTP(S) URLs and unique hex keys");
+    }
+    keys.add(key);
+  }
+  cfg.trustForwardedFor = cfg.trustForwardedFor.map(ip => {
+    const normalized = normalizeIp(ip);
+    if (!normalized) throw new Error(`Config error: invalid trusted proxy ${ip}`);
+    return normalized;
+  });
+  cfg.ownAddresses = cfg.ownAddresses.map(ip => {
+    const normalized = normalizeIp(ip);
+    if (!normalized) throw new Error(`Config error: invalid own address ${ip}`);
+    return normalized;
+  });
   if (!cfg.source.url) {
     throw new Error("Config error: source.url is required (set OMNIPOINT_SOURCE_URL or --source-url)");
   }
+  if (!Number.isSafeInteger(cfg.source.refreshIntervalSec) || cfg.source.refreshIntervalSec < 1 ||
+      !Number.isSafeInteger(cfg.source.targetValidators) || cfg.source.targetValidators! < 1 ||
+      cfg.source.targetValidators! > 256 ||
+      typeof cfg.source.chain !== "boolean" ||
+      (cfg.forward.sharedAddress !== undefined && typeof cfg.forward.sharedAddress !== "boolean") ||
+      !Number.isFinite(cfg.probe.maxLatencyMs) || cfg.probe.maxLatencyMs! <= 0 ||
+      !Number.isFinite(cfg.probe.minPingRatio) || cfg.probe.minPingRatio! <= 0 || cfg.probe.minPingRatio! > 1)
+    throw new Error("Invalid discovery, proxy or probe thresholds");
   if (cfg.probe.windowSize < 1) {
     throw new Error("Config error: probe.windowSize must be >= 1");
   }

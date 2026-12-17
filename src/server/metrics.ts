@@ -1,6 +1,10 @@
 import type { EndpointStore } from "../store/endpointStore.js";
 
 export interface ForwardMetrics {
+  rate_limited: number;
+  request_too_large: number;
+  reply_too_large: number;
+  affinity_misses: number;
   total: Map<string, number>;
   latency: Map<string, number[]>;
   errors: Map<string, number>;
@@ -96,8 +100,23 @@ export function formatMetrics(store: EndpointStore, forwardMetrics?: ForwardMetr
     lines.push(`omnipoint_endpoint_block_height{endpoint="${state.endpoint.name}"} ${block}`);
   }
 
+  lines.push("# HELP omnipoint_affinity_conflicts_total Conflicting upstream identity claims");
+  lines.push("# TYPE omnipoint_affinity_conflicts_total counter");
+  lines.push(`omnipoint_affinity_conflicts_total ${store.affinity.conflicts}`);
+
   // Forward metrics
   if (forwardMetrics) {
+    const help = {
+      rate_limited: "Requests refused by admission limits",
+      request_too_large: "Request bodies exceeding the size limit",
+      reply_too_large: "Upstream replies exceeding the size limit",
+      affinity_misses: "Broadcasts missing an available confirmation target",
+    };
+    for (const key of Object.keys(help) as (keyof typeof help)[]) {
+      lines.push(`# HELP omnipoint_${key}_total ${help[key]}`);
+      lines.push(`# TYPE omnipoint_${key}_total counter`);
+      lines.push(`omnipoint_${key}_total ${forwardMetrics[key]}`);
+    }
     lines.push("# HELP omnipoint_forward_requests_total Total forwarded requests");
     lines.push("# TYPE omnipoint_forward_requests_total counter");
     for (const [endpoint, count] of forwardMetrics.total) {
