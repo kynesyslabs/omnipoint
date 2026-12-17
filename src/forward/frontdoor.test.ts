@@ -2369,15 +2369,30 @@ test("the server starts and serves when network interfaces cannot be listed", as
   expect(((await own.json()) as any).error.message).toContain("Web2 request target not allowed");
 });
 
-function web2Confirm(url: string, hash: string) {
+function web2Confirm(url: string, hash: string, targetUrl = url) {
   const t = transaction(hash) as any;
   t.content.type = "web2Request";
   t.content.data = ["web2Request", { message: { sessionId: "s", payload: "", authorization: "", web2Request: {
     raw: { action: "START_PROXY", method: "GET", url, headers: {}, parameters: [], stage: { origin: { identity: "", connection_url: "" } } },
-    result: { targetUrl: url }, hash: "", signature: { type: "ed25519", data: "" },
+    result: { targetUrl }, hash: "", signature: { type: "ed25519", data: "" },
   } } }];
   return { method: "execute", params: [{ extra: "confirmTx", data: t }] };
 }
+
+test("web2 rejects unparsed targets in either field before forwarding", async () => {
+  const f = fixture(quiet, ["a"], async () => ["93.184.216.34"]);
+  const valid = "https://public.example/";
+  for (const url of ["http://[203.0.113.1]/", "http://203.0.113.1:99999/",
+    "203.0.113.1:53550/", "ftp://203.0.113.1/"]) {
+    for (const raw of [true, false]) {
+      const rpc = web2Confirm(raw ? url : valid, "invalid-" + url + raw, raw ? valid : url);
+      const response = await f.post(rpc);
+      expect(response.status).toBe(403);
+      expect((await response.json() as any).error.message).toContain("Web2 request target not allowed");
+    }
+  }
+  expect(f.hits).toHaveLength(0);
+});
 
 test("web2 requests naming a validator, this host or a private address are refused before forwarding", async () => {
   const lookups: string[] = [];
@@ -2482,7 +2497,31 @@ test("the roster learns a validator address even if it leaves before the first w
   }
   expect(f.hits).toHaveLength(0);
   expect((await f.post(web2Confirm("https://public.example/", "public"))).status).toBe(200);
-  expect(lookups).toEqual(["node.example", "alias.example", "public.example"]);
+  expect(lookups).toEqual(["node.example", "node.example", "alias.example", "public.example"]);
+});
+
+test("adding a validator during target DNS returns a retryable web2 error before dispatch", async () => {
+  const started = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<string[]>();
+  const f = fixture(quiet, ["a"], async host => {
+    if (host === "node2.example") return ["93.184.216.36"];
+    started.resolve();
+    return answer.promise;
+  });
+  const url = "https://alias.example/";
+  const pending = f.post(web2Confirm(url, "pending"));
+  await started.promise;
+  const node = { ...f.endpoints[0]!, name: "extra", url: "https://node2.example/" };
+  f.store.updateEndpoints([...f.endpoints, node]);
+  await Bun.sleep(0);
+  answer.resolve(["93.184.216.36"]);
+  const r = await pending;
+  expect(r.status).toBe(503);
+  expect(await r.json()).toMatchObject({
+    jsonrpc: "2.0", error: { code: -32000, message: expect.stringContaining("Retry later") },
+  });
+  expect((await f.post(web2Confirm(url, "retry"))).status).toBe(403);
+  expect(f.hits).toHaveLength(0);
 });
 
 test("an unresolved removal returns a retryable web2 error and leaves nonce reads available", async () => {
@@ -2500,15 +2539,21 @@ test("an unresolved removal returns a retryable web2 error and leaves nonce read
   expect(await nonce.json()).toMatchObject({ response: { response: 7 } });
 });
 
-test("refusal drains bound pending readers and release places after a short body", async () => {
+test("refusal drains delay excess requests at both caps and release reader places", async () => {
   const drains = new RefusalDrains();
   const req = new Request("http://localhost/", { method: "POST", headers: { "content-length": "2" }, body: "ok" });
   const pending = Promise.withResolvers<{ done: true; value: undefined }>();
   const reader = { read: () => pending.promise, cancel: async () => {} };
   const full = Array.from({ length: 64 }, () => drains.discard(req, "0", reader));
-  expect(await drains.discard(req, "0")).toBe(false);
+  const start = performance.now();
+  const local = drains.discard(req, "0");
   for (let i = 0; i < 960; i++) full.push(drains.discard(req, String(1 + i % 15), reader));
-  expect(await drains.discard(req, "new")).toBe(false);
+  const global = drains.discard(req, "new", reader, 1);
+  expect(await drains.discard(req, "0", reader, 2)).toBe(true);
+  await Promise.all([local, global].map(async refusal => {
+    expect(await refusal).toBe(false);
+    expect(performance.now() - start).toBeGreaterThanOrEqual(950);
+  }));
   pending.resolve({ done: true, value: undefined });
   expect((await Promise.all(full)).some(Boolean)).toBe(false);
   expect(await drains.discard(req, "new")).toBe(true);

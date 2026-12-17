@@ -416,11 +416,14 @@ In every measured overload, including floods of copies of one proof, each
 accepted confirmation also completed its broadcast. Key routing and the
 per-validator broadcast reserve still apply.
 
-**Connection reuse on refusal.** To avoid reconnecting on each refusal,
-OmniPoint discards a declared body of up to 16 KiB in chunks. It allows
-at most 1 s within the remaining upload deadline. Up to 1,024 drains can
-run at once, with up to 64 per client. Larger, chunked, slow or excess
-requests close the connection if the body is still unread.
+**Connection reuse on refusal.** Closing every refused connection immediately
+can turn thousands of incomplete uploads into a tight reconnect loop.
+Bun can spend so much time accepting sockets that health checks and wallet
+requests stall. OmniPoint discards declared bodies up to 16 KiB in chunks
+for up to 1 s within the remaining upload deadline. Fully drained connections
+can be reused. At 1,024 active drains or 64 for one client, OmniPoint waits
+1 s before refusing and closing an unread small request, without starting
+another drain. Larger and chunked bodies still close immediately if unread.
 
 Ordinary reads use up to eight positions per client and twelve per
 network, subject to the reply limits below. Nonce, address info and
@@ -556,13 +559,16 @@ A DemosWork script with a web2 step (from `prepareWeb2Step`), or a
 fetch. OmniPoint checks those URLs before forwarding a `confirmTx` or
 `broadcastTx`. These fields are read:
 - `content.data[1].message.web2Request.raw.url` and `.result.targetUrl`.
-- `content.data[1].steps[*].content.raw.url` for steps with `context: "web2"`.
+- `content.data[1].steps[*].content.raw.url` and `.result.targetUrl` for
+  steps with `context: "web2"`.
 
 The request gets HTTP 403 (a JSON-RPC error) if the host, on any port,
 is or resolves to any of these:
 - a validator known to this instance, matched by name or by address,
-  including that address inside an IPv4-compatible, NAT64 (`64:ff9b::`)
-  or 6to4 (`2002::`) IPv6 address;
+  including that address inside an IPv4-compatible, IPv4-mapped,
+  NAT64 (`64:ff9b::/96`) or 6to4 (`2002::`) IPv6 address;
+- any other address within `64:ff9b::/32`, or an IPv4-translated SIIT
+  address (`::ffff:0:0:0/96`), even if the last 32 bits look public;
 - one of this instance's interface or listen addresses, or `ownAddresses`;
 - a loopback, private, CGNAT, link-local (including cloud metadata),
   multicast or reserved address, including the same IPv6 forms.
@@ -576,7 +582,8 @@ clears this history.
 
 Other refusals, each a JSON-RPC error:
 - A present `raw.url` or `result.targetUrl` in a recognised web2 request
-  or web2 step must be a string. Other types get HTTP 403.
+  or web2 step must be a string that parses as an absolute HTTP or HTTPS
+  URL. Invalid URLs, relative paths and other schemes get HTTP 403.
 - More than 8 distinct hosts in one transaction: HTTP 403, "Too many web2
   hosts in one transaction".
 - A host that does not resolve within its 2 s budget: HTTP 403.
@@ -603,9 +610,8 @@ OmniPoint logs a warning and starts. It then refuses only `ownAddresses`,
 the listen address and the private ranges as instance targets, so set
 `ownAddresses` there.
 
-Content that is not one of these SDK shapes, and URLs that are not
-`http(s)`, are forwarded unchanged. This is defence in depth only: DNS
-can change between this check and the validator's own fetch, so
+Content outside these SDK shapes is forwarded unchanged. DNS can change
+between this check and the validator's own fetch, so
 validators must still apply their own egress rules.
 
 ### Broadcast affinity

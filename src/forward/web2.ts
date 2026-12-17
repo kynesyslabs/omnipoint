@@ -34,6 +34,7 @@ const HOLD_MS = 10000;
 const TTL_MS = 30000;
 const RETRY_MS = 5000;
 const CACHE = 1024;
+const HISTORY_LIMIT = 8192;
 
 const defaultLookup: Lookup = host =>
   dnsLookup(host, { all: true, verbatim: true }).then(list => list.map(a => a.address));
@@ -88,14 +89,22 @@ function groups(ip: string) {
 }
 const embedded = (hi: number, lo: number) => [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
 
-// The IPv4 address inside an IPv4-compatible (::a.b.c.d), NAT64 (64:ff9b::)
+// Only the well-known /96 places all four IPv4 bytes at the end.
+// Other NAT64 layouts may have a nonzero suffix. SIIT's translated
+// prefix (::ffff:0:0:0/96) is distinct from IPv4-mapped addresses.
+function unsupportedTranslation(g: number[]) {
+  return (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).some(n => n !== 0)) ||
+    (g.slice(0, 4).every(n => n === 0) && g[4] === 0xffff && g[5] === 0);
+}
+
+// The IPv4 address inside an IPv4-compatible (::a.b.c.d), NAT64 (64:ff9b::/96)
 // or 6to4 (2002::) address. IPv4-mapped forms are already normalized to IPv4.
 export function embeddedV4(ip: string) {
   if (isIP(ip) !== 6) return;
   const g = groups(ip);
   if (g.length !== 8 || g.some(n => !Number.isInteger(n))) return;
   if (g.slice(0, 6).every(n => n === 0)) return g[6] === 0 && g[7]! <= 1 ? undefined : embedded(g[6]!, g[7]!);
-  if (g[0] === 0x64 && g[1] === 0xff9b) return embedded(g[6]!, g[7]!);
+  if (g[0] === 0x64 && g[1] === 0xff9b && !unsupportedTranslation(g)) return embedded(g[6]!, g[7]!);
   if (g[0] === 0x2002) return embedded(g[1]!, g[2]!);
 }
 
@@ -106,7 +115,7 @@ export function privateAddress(raw: string) {
   if (!ip) return true;
   if (isIP(ip) === 4) return privateV4(ip);
   const g = groups(ip);
-  if (g.length !== 8 || g.some(n => !Number.isInteger(n))) return true;
+  if (g.length !== 8 || g.some(n => !Number.isInteger(n)) || unsupportedTranslation(g)) return true;
   if (g.slice(0, 6).every(n => n === 0) && g[6] === 0 && g[7]! <= 1) return true;
   const v4 = embeddedV4(ip);
   if (v4) return privateV4(v4);
@@ -242,12 +251,17 @@ export class Web2Guard {
   private peers = new Map<string, Entry>();
   // Last good addresses of each roster name, kept through failed lookups.
   private good = new Map<string, string[]>();
+  // Keep superseded answers until removal, independently of cache eviction.
+  // A null set means the history budget was exhausted for this host.
+  private history = new Map<string, Set<string> | null>();
+  private historySize = 0;
+  private rosterUrls = new Set<string>();
+  private rosterVersion = 0;
   private retirementMs: number;
   private retired = new Map<string, number>();
   // Latest expiry first. If the head has expired, so has every unknown
   // name. Entries leave with their retired key or on a successful lookup.
   private unknown = new Ready<string>(host => -this.retired.get(host)!);
-  private retirementVersion = 0;
   private overflowUntil = 0;
   private slow = new Map<string, number>();
   private pool = new LookupPool();
@@ -281,9 +295,37 @@ export class Web2Guard {
   // Learn the addresses even if the entire roster comes and goes between
   // web2 requests. Share the same cache and in-flight work as check().
   refreshRoster() {
-    for (const url of this.validators()) {
+    const urls = new Set(this.validators());
+    if (urls.size !== this.rosterUrls.size || [...urls].some(url => !this.rosterUrls.has(url))) {
+      this.rosterUrls = urls;
+      this.rosterVersion++;
+    }
+    for (const url of urls) {
       const host = hostOf(url);
-      if (host && !isIP(host)) void this.roster(host);
+      if (host && !isIP(host)) void this.active(host);
+    }
+  }
+
+  private active(host: string) {
+    if (!isIP(host) && !this.history.has(host)) {
+      this.history.set(host, new Set());
+      this.observe(host, this.good.get(host) ?? []);
+    }
+    return this.roster(host);
+  }
+
+  private observe(host: string, addresses: string[]) {
+    const seen = this.history.get(host);
+    if (!seen) return;
+    for (const address of addresses) {
+      if (seen.has(address)) continue;
+      if (this.historySize >= HISTORY_LIMIT) {
+        this.historySize -= seen.size;
+        this.history.set(host, null);
+        return;
+      }
+      seen.add(address);
+      this.historySize++;
     }
   }
 
@@ -292,22 +334,33 @@ export class Web2Guard {
   retire(url: string) {
     const host = hostOf(url);
     if (!host) return;
-    this.retirementVersion++;
+    this.rosterVersion++;
     const until = this.now() + this.retirementMs;
     if (isIP(host)) {
       this.retain(normalizeIp(host), until);
       return;
     }
     this.retain(host, until);
-    const addresses = this.good.get(host);
-    if (!addresses) this.unknown.add(host);
-    else for (const address of addresses) this.retain(address, until);
+    const seen = this.history.get(host);
+    this.history.delete(host);
+    if (seen === null) this.overflowUntil = Math.max(this.overflowUntil, until);
+    if (seen) {
+      this.historySize -= seen.size;
+      for (const address of seen) this.retain(address, until);
+    }
+    for (const address of this.good.get(host) ?? []) this.retain(address, until);
+    // Neither a cached answer nor an older in-flight lookup covers removal.
+    if (this.retired.has(host)) this.unknown.add(host);
+    this.peers.delete(host);
+    void this.roster(host);
   }
 
   private retain(value: string | undefined, until: number) {
     if (!value || (this.retired.get(value) ?? 0) >= until) return;
+    // A superseded DNS request can still add a previously unseen address.
+    if (!this.isRetired(value)) this.rosterVersion++;
     this.retired.delete(value);
-    if (this.retired.size >= 8192) {
+    if (this.retired.size >= HISTORY_LIMIT) {
       const [oldest, expires] = this.retired.entries().next().value!;
       this.unknown.remove(oldest);
       this.retired.delete(oldest);
@@ -337,8 +390,7 @@ export class Web2Guard {
   }
 
   // Resolves to the addresses, undefined for no answer, or "slow" after LOOKUP_MS.
-  private run(host: string, release?: () => void, deadline = this.now() + LOOKUP_MS) {
-    const physical = this.addresses(host);
+  private run(physical: Promise<string[] | undefined>, release?: () => void, deadline = this.now() + LOOKUP_MS) {
     if (release) {
       const hold = setTimeout(release, HOLD_MS);
       physical.finally(() => {
@@ -359,22 +411,36 @@ export class Web2Guard {
     if (isIP(host)) return Promise.resolve([host]);
     const hit = this.peers.get(host);
     if (hit && hit.expires > this.now()) return hit.addresses;
-    const entry: Entry = { expires: this.now() + TTL_MS, addresses: this.run(host).then(result => {
-      const addresses = Array.isArray(result) ? result.map(normalizeIp) : [];
-      if (addresses.length && addresses.every(ip => ip !== undefined)) {
-        this.good.delete(host);
-        if (this.good.size >= CACHE) this.good.delete(this.good.keys().next().value!);
-        this.good.set(host, addresses);
-        // The roster may have changed during this lookup.
-        const until = this.retired.get(host);
-        if (until && until > this.now()) {
-          for (const address of addresses) this.retain(address, until);
-        }
-        this.unknown.remove(host);
-        return addresses;
+    // Bound the caller's wait, but still record a physical DNS answer that
+    // arrives after the timeout or after a newer lookup replaced this one.
+    const physical = this.addresses(host).then(result => {
+      const addresses = result?.map(normalizeIp);
+      if (!addresses?.length || !addresses.every(ip => ip !== undefined)) return;
+      this.observe(host, addresses);
+      const until = this.retired.get(host);
+      if (until && until > this.now()) {
+        for (const address of addresses) this.retain(address, until);
       }
+      if (this.peers.get(host) !== entry) return addresses;
+      const previous = this.good.get(host);
+      const next = new Set(addresses);
+      if (!previous || previous.length !== next.size || previous.some(ip => !next.has(ip))) {
+        this.rosterVersion++;
+      }
+      this.good.delete(host);
+      if (this.good.size >= CACHE) this.good.delete(this.good.keys().next().value!);
+      this.good.set(host, [...next]);
+      this.unknown.remove(host);
+      return addresses;
+    });
+    const entry: Entry = { expires: this.now() + TTL_MS, addresses: this.run(physical).then(result => {
+      if (Array.isArray(result)) return result;
       entry.expires = Math.min(entry.expires, this.now() + RETRY_MS);
-      return this.good.get(host);
+      // Preserve last-good fallback after a failed refresh. A superseded
+      // lookup must never clear the current retirement's pending marker.
+      const previous = this.good.get(host);
+      if (this.peers.get(host) === entry && previous && result !== "slow") this.unknown.remove(host);
+      return previous;
     }) };
     this.remember(this.peers, host, entry);
     return entry.addresses;
@@ -422,7 +488,7 @@ export class Web2Guard {
     }
     // Only one deadline for the initiating check. Publish the slow mark
     // before resolving that check, even if acquiring a place took time.
-    const addresses = this.run(host, release, deadline).then(result => {
+    const addresses = this.run(this.addresses(host), release, deadline).then(result => {
       if (result !== "slow") return result;
       if (parent) {
         this.slow.delete(parent);
@@ -442,7 +508,8 @@ export class Web2Guard {
     if (!urls) return "blocked";
     for (const url of urls) {
       const host = hostOf(url);
-      if (host) hosts.add(host);
+      if (!host) return "blocked";
+      hosts.add(host);
     }
     if (!hosts.size) return;
     if (hosts.size > MAX_WEB2_HOSTS) return "hosts";
@@ -454,19 +521,28 @@ export class Web2Guard {
     }
     for (const host of hosts) if (validatorHosts.has(host) || this.isRetired(host)) return "blocked";
     if (this.overflowUntil > this.now()) return "roster";
-    const version = this.retirementVersion;
+    const membership = this.rosterUrls;
     // Retry at most one missing retired name alongside the live roster.
-    // A cold removal may already have an in-flight lookup from refreshRoster.
     const missing = this.unknown.head;
-    if (missing && this.isRetired(missing)) validatorHosts.add(missing);
+    const lookups = [...validatorHosts].map(host => this.active(host));
+    if (missing && this.isRetired(missing)) {
+      if (!validatorHosts.has(missing)) lookups.push(this.roster(missing));
+      // A cached answer cannot stand in for the pending retirement lookup.
+      if (this.good.has(missing)) return "roster";
+    }
     const forbidden = new Set(this.own);
-    const peers = await Promise.all([...validatorHosts].map(host => this.roster(host)));
+    const peers = await Promise.all(lookups);
+    if (membership !== this.rosterUrls) return "roster";
     // Fail closed: without every validator's addresses no target is safe.
     const pending = this.unknown.head;
     if (peers.some(p => !p) || (pending && this.isRetired(pending)) || this.overflowUntil > this.now()) return "roster";
-    for (const address of peers.flat()) {
-      const ip = address && normalizeIp(address);
-      if (ip) forbidden.add(ip);
+    // Warming the roster can itself publish new answers. Snapshot the
+    // latest sets together after all joins, then guard each target await.
+    const version = this.rosterVersion;
+    for (const host of validatorHosts) {
+      const addresses = isIP(host) ? [normalizeIp(host)] : this.good.get(host);
+      if (!addresses) return "roster";
+      for (const ip of addresses) if (ip) forbidden.add(ip);
     }
     const refused = (address: string) => {
       const ip = normalizeIp(address);
@@ -479,11 +555,10 @@ export class Web2Guard {
     for (const host of hosts) {
       if (isIP(host)) continue;
       const addresses = await this.resolve(host, { client, network }, deadline, signal);
+      if (version !== this.rosterVersion || this.overflowUntil > this.now()) return "roster";
       if (addresses === "busy") return "busy";
       if (!addresses) return "unresolved";
       if (addresses.some(refused)) return "blocked";
     }
-    // A removal during target DNS can invalidate even a previously checked literal.
-    if (version !== this.retirementVersion || this.overflowUntil > this.now()) return "roster";
   }
 }

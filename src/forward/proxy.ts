@@ -42,6 +42,7 @@ export function supportedEncoding(headers: Headers) {
 
 // Keep small, fully drained requests reusable without retaining a second
 // copy of the body. Both early refusal and mid-upload refusal share this cap.
+const REFUSAL_MS = 1000;
 export class RefusalDrains {
   private active = 0;
   private clients = new Map<string, number>();
@@ -52,12 +53,17 @@ export class RefusalDrains {
     if (!(length > 0 && length <= MAX_BUFFERED) || req.headers.has("transfer-encoding")) return false;
     if (size === length) return true;
     const held = this.clients.get(client) ?? 0;
-    if (this.active >= 1024 || held >= 64) return false;
+    if (this.active >= 1024 || held >= 64) {
+      // Closing immediately drives reconnect loops that starve Bun's timers.
+      // Hold the refusal without acquiring another reader or buffering chunks.
+      await Bun.sleep(REFUSAL_MS);
+      return false;
+    }
     reader ??= req.body?.getReader();
     if (!reader) return false;
     this.active++;
     this.clients.set(client, held + 1);
-    const timer = setTimeout(() => reader.cancel().catch(() => {}), 1000);
+    const timer = setTimeout(() => reader.cancel().catch(() => {}), REFUSAL_MS);
     try {
       while (size < length) {
         const chunk = await reader.read();

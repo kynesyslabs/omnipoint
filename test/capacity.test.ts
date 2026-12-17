@@ -55,9 +55,9 @@ async function run(scenario: string, competitors = 0, variant = "signed", invali
   let executing = 0, peakExecuting = 0, attackerConfirms = 0;
   let windowEnd = 0, executeStarts = 0;
   const epoch = performance.now();
-  // Background workloads beside the NAT and app: busy readers or paused execute readers.
-  const reading = variant.startsWith("read-") || variant === "pausedExec";
-  const validators = competitors || invalidPercent || think || reading ? 20 : Number(process.env.CAPACITY_VALIDATORS ?? 15);
+  const drips = variant.startsWith("drip") ? Number(variant.slice(4)) : 0;
+  const background = variant.startsWith("read-") || variant === "pausedExec" || drips > 0;
+  const validators = competitors || invalidPercent || think || background ? 20 : Number(process.env.CAPACITY_VALIDATORS ?? 15);
   const nodes = Array.from({ length: validators }, (_, i) => Bun.serve({
     hostname, port: 0,
     async fetch(req) {
@@ -128,7 +128,7 @@ async function run(scenario: string, competitors = 0, variant = "signed", invali
     });
     cleanup.push(() => proxy.kill());
     const url = await ready.promise;
-    const neighbour = variant === "neighbour" ? "192.0.2.250" : variant === "abort6" ? "2001:db8:100:fe::2" : seconds && !competitors && !reading ? "127.0.0.2" : scenario === "ipv6" || scenario === "v6" ? "2001:db8:0:fe::2" : "10.0.0.250";
+    const neighbour = variant === "neighbour" ? "192.0.2.250" : variant === "abort6" ? "2001:db8:100:fe::2" : seconds && !competitors && !background ? "127.0.0.2" : scenario === "ipv6" || scenario === "v6" ? "2001:db8:0:fe::2" : "10.0.0.250";
     const adapterFor = (ip: string) => {
       // Supply proxy metadata without modifying the SDK's generated RPC.
       const adapter = Bun.serve({
@@ -158,7 +158,7 @@ async function run(scenario: string, competitors = 0, variant = "signed", invali
     };
     const clients = await Promise.all(["198.51.100.1", neighbour].map(ip => sdk(adapterFor(ip))));
     const counts = Promise.withResolvers<{ sent: number; completed: number; refused: number }>();
-    const load =seconds && !reading ? undefined : Bun.spawn([process.execPath, pulse ? "test/traffic.ts" : "test/workloads.ts", url, reading ? variant : scenario], {
+    const load = seconds && !background ? undefined : Bun.spawn([process.execPath, pulse ? "test/traffic.ts" : "test/workloads.ts", url, background ? variant : scenario], {
       env: { ...process.env, BUN_CONFIG_MAX_HTTP_REQUESTS: "2048" },
       ipc(msg) { counts.resolve(msg); },
     });
@@ -178,7 +178,7 @@ async function run(scenario: string, competitors = 0, variant = "signed", invali
     windowEnd = performance.now() + seconds * 1000;
     for (const w of workers) w.child.send(seconds);
     const wallets = seconds ? walletLoad(new URL(url), seconds, false, burst, think) : undefined;
-    const exchange = scenario === "sustain" || competitors || invalidPercent || think || reading
+    const exchange = scenario === "sustain" || competitors || invalidPercent || think || background
       ? walletLoad(adapterFor("192.0.2.1"), seconds, true) : undefined;
     const start = performance.now();
     if (scenario === "rotation") {
@@ -265,9 +265,22 @@ async function run(scenario: string, competitors = 0, variant = "signed", invali
       expect(sustained!.invalid).toBe(4 * invalidPercent);
       expect(sustained!.completed + sustained!.invalid).toBe(400);
     }
+    expect(health.length).toBeGreaterThan(10);
+    expect(p95(health)).toBeLessThan(pulse ? 100 : 1000);
+    expect(wrongKey).toBe(0);
+    if (drips) {
+      // Direct exposure, without the deployment proxy. Measure both wallets
+      // and the app, but the neighbour shares a saturated upload network.
+      expect(generated!.sent).toBeGreaterThanOrEqual(drips);
+      expect(lag).toBeLessThan(1000);
+      expect(sustained!.sent).toBe(400);
+      expect(sustained!.completed).toBeGreaterThanOrEqual(380);
+      expect(results[0]!.pairs).toBeGreaterThanOrEqual(19);
+      return;
+    }
     if (variant.startsWith("read-")) expect(generated!.completed).toBeGreaterThan(4000);
     if (variant === "pausedExec") expect(sizedReplies).toBeGreaterThan(50);
-    if (competitors || invalidPercent || think || reading) {
+    if (competitors || invalidPercent || think || background) {
       expect(app!.completed).toBe(200);
       for (const side of results) expect(side.pairs).toBe(20);
     }
@@ -294,9 +307,6 @@ async function run(scenario: string, competitors = 0, variant = "signed", invali
       expect(results[1]!.nonce).toBe(20);
       expect(results[1]!.pairs).toBe(20);
     }
-    expect(health.length).toBeGreaterThan(10);
-    expect(p95(health)).toBeLessThan(pulse ? 100 : 1000);
-    expect(wrongKey).toBe(0);
     if (scenario === "rotation") expect(rechecked).toBe(true);
     if (scenario === "smallReplies" || scenario === "largeReplies") {
       expect(sizedReplies).toBeGreaterThanOrEqual(scenario === "smallReplies" ? 8 : 12);
@@ -331,6 +341,11 @@ for (const scenario of ["slow", "slowPairs", "headers", "one", "v4x16", "v4x64",
 }
 
 test("50 SDK wallets and a five-pair/s app for four minutes on the configured validators", () => run("sustain"), 270000);
+for (const sockets of [4000, 8000]) {
+  test(`${sockets} incomplete 16 KiB uploads with slowNat and app`,
+    () => run("slowNat", 0, "drip" + sockets), 75000);
+}
+
 test("one-second executes leave nonce capacity for 50 SDK wallets", () => run("slowNat"), 65000);
 
 test("4096 wallet networks with reads spaced 3.2 seconds apart", () => run("paced"), 45000);

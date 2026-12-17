@@ -60,8 +60,8 @@ test("validator addresses on any port, by address or by name, are refused", asyn
   expect(await guard.check(web2("https://nowhere.example/"))).toBe("unresolved");
   expect(await guard.check(web2("https://ok.example/api"))).toBeUndefined();
   expect(await guard.check(work("https://ok.example/1", "https://ok.example/2"))).toBeUndefined();
-  // Not an SDK URL: forwarded unchanged, the node applies its own rules.
-  expect(await guard.check(web2("ftp://10.0.0.1/"))).toBeUndefined();
+  expect(await guard.check(web2("ftp://10.0.0.1/"))).toBe("blocked");
+  expect(await guard.check(work("https://ok.example/", "/relative"))).toBe("blocked");
   // Answers are cached, and roster names resolve apart from client names.
   expect(lookups.filter(h => h === "ok.example")).toHaveLength(1);
   expect(lookups.filter(h => h === "node.example")).toHaveLength(1);
@@ -87,6 +87,22 @@ test("too many hosts has its own verdict", async () => {
   const urls = Array.from({ length: 9 }, (_, i) => `https://h${i}.example/`);
   expect(await guard.check(work(...urls))).toBe("hosts");
   expect(await guard.check(work(...urls.slice(0, 8)))).toBeUndefined();
+});
+
+test("refuses ambiguous NAT64 and SIIT literals and aliases", async () => {
+  const local = "64:ff9b:1:cb00:71:a00:808:808";
+  const siit = "::ffff:0:cb00:710a";
+  const guard = new Web2Guard(() => ["http://203.0.113.10/"], "0.0.0.0",
+    async host => [host === "local.example" ? local : siit]);
+  guard.retire("http://203.0.113.20/");
+  for (const host of [`[${local}]`, "[64:ff9b:1:cb00:71:1400:808:808]", "local.example",
+    `[${siit}]`, "siit.example", "[64:ff9b::cb00:710a]", "[64:ff9b::1:808:808]",
+    "[::ffff:0:808:808]"]) {
+    expect(await guard.check(web2(`http://${host}/`))).toBe("blocked");
+  }
+  for (const host of ["64:ff9b::808:808", "::ffff:808:808"]) {
+    expect(await guard.check(web2(`https://[${host}]/`))).toBeUndefined();
+  }
 });
 
 test("validator addresses inside NAT64, 6to4 and compatible forms are refused", async () => {
@@ -227,6 +243,7 @@ test("retirement protects names, cached addresses and aliases until the longer g
       [host === "public.example" ? "93.184.216.34" : "203.0.113.10"], { now: () => now, retirementSec });
     expect(await guard.check(web2("https://public.example/"))).toBeUndefined();
     guard.retire(roster.pop()!);
+    await Bun.sleep(0);
     now = Math.max(3600, retirementSec) * 1000 - 1;
     for (const host of ["node.example", "203.0.113.10", "alias.example", "[64:ff9b::cb00:710a]"]) {
       expect(await guard.check(web2(`https://${host}:8080/`))).toBe("blocked");
@@ -236,6 +253,164 @@ test("retirement protects names, cached addresses and aliases until the longer g
     expect(await guard.check(web2("https://node.example/"))).toBeUndefined();
     expect(await guard.check(web2("https://203.0.113.10/"))).toBeUndefined();
   }
+});
+
+test("warm retirement checks fresh DNS and retains every observed address until removal time plus grace", async () => {
+  let now = 0;
+  const roster = ["https://node.example/"];
+  const fresh = Promise.withResolvers<string[]>();
+  const old = ["203.0.113.9", "203.0.113.10"];
+  const latest = "93.184.216.35";
+  let calls = 0;
+  const guard = new Web2Guard(() => roster, "0.0.0.0", async host => {
+    if (host === "node.example") {
+      const cached = old[calls++];
+      return cached ? [cached] : fresh.promise;
+    }
+    return [host === "old.example" ? old[1]! : latest];
+  }, { now: () => now });
+  for (const address of old) {
+    now += 30000;
+    expect(await guard.check(web2(`https://${address}/`))).toBe("blocked");
+  }
+  guard.retire(roster.pop()!);
+  expect(calls).toBe(3);
+  const safe = web2("https://93.184.216.34/");
+  expect(await guard.check(safe)).toBe("roster");
+  expect(await guard.check(transaction("native"))).toBeUndefined();
+  now += 1000;
+  fresh.resolve([latest]);
+  await Bun.sleep(0);
+  now += 3598999;
+  for (const host of [...old, latest, "old.example", "new.example", "[::cb00:710a]", "[::5db8:d823]",
+    "[64:ff9b::cb00:710a]", "[64:ff9b::5db8:d823]"]) {
+    expect(await guard.check(web2(`https://${host}/`))).toBe("blocked");
+  }
+  expect(await guard.check(safe)).toBeUndefined();
+  now++;
+  for (const address of [...old, latest]) expect(await guard.check(web2(`https://${address}/`))).toBeUndefined();
+});
+
+test("the roster wait timeout does not discard a late retirement answer", async () => {
+  const roster = ["https://node.example/"];
+  const fresh = Promise.withResolvers<string[]>();
+  const guard = new Web2Guard(() => roster, "0.0.0.0", async () =>
+    roster.length ? ["203.0.113.10"] : fresh.promise);
+  const safe = web2("https://93.184.216.34/");
+  expect(await guard.check(safe)).toBeUndefined();
+  guard.retire(roster.pop()!);
+  await Bun.sleep(2050);
+  expect(await guard.check(safe)).toBe("roster");
+  fresh.resolve(["93.184.216.35"]);
+  await Bun.sleep(0);
+  expect(await guard.check(web2("https://93.184.216.35/"))).toBe("blocked");
+  expect(await guard.check(safe)).toBeUndefined();
+});
+
+test("a superseded refresh cannot clear a pending retirement or discard its own answer", async () => {
+  let now = 0;
+  const roster = ["https://node.example/"];
+  const refresh = Promise.withResolvers<string[]>();
+  const retirement = Promise.withResolvers<string[]>();
+  const answers = [Promise.resolve(["203.0.113.10"]), refresh.promise, retirement.promise];
+  const guard = new Web2Guard(() => roster, "0.0.0.0", () => answers.shift()!, { now: () => now });
+  const safe = web2("https://93.184.216.34/");
+  expect(await guard.check(safe)).toBeUndefined();
+  now = 30000;
+  guard.refreshRoster();
+  guard.retire(roster.pop()!);
+  refresh.resolve(["203.0.113.11"]);
+  await Bun.sleep(0);
+  expect(await guard.check(safe)).toBe("roster");
+  retirement.resolve(["203.0.113.12"]);
+  await Bun.sleep(0);
+  expect(await guard.check(safe)).toBeUndefined();
+  for (const suffix of [10, 11, 12]) {
+    expect(await guard.check(web2(`https://203.0.113.${suffix}/`))).toBe("blocked");
+  }
+});
+
+test("a late pre-removal address invalidates a literal checked while target DNS was pending", async () => {
+  const warm = Promise.withResolvers<string[]>();
+  const started = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<string[]>();
+  const roster = ["https://node.example/"];
+  const guard = new Web2Guard(() => roster, "0.0.0.0", async host => {
+    if (host === "node.example") return roster.length ? warm.promise : ["203.0.113.10"];
+    started.resolve();
+    return answer.promise;
+  });
+  guard.refreshRoster();
+  guard.retire(roster.pop()!);
+  const check = guard.check(work("https://203.0.113.11/", "https://public.example/"));
+  await started.promise;
+  warm.resolve(["203.0.113.11"]);
+  await Bun.sleep(0);
+  answer.resolve(["93.184.216.34"]);
+  expect(await check).toBe("roster");
+  expect(await guard.check(web2("https://203.0.113.11/"))).toBe("blocked");
+});
+
+test("a validator address change stops a pending multi-target check before the next lookup", async () => {
+  let now = 0;
+  const started = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<string[]>();
+  const lookedUp: string[] = [];
+  const guard = new Web2Guard(() => ["https://node.example/"], "0.0.0.0", async host => {
+    if (host === "node.example") return [now >= 30000 ? "93.184.216.36" : "203.0.113.10"];
+    lookedUp.push(host);
+    started.resolve();
+    return answer.promise;
+  }, { now: () => now });
+  guard.refreshRoster();
+  now = 29900;
+  const check = guard.check(work("https://93.184.216.36/", "https://first.example/", "https://second.example/"));
+  await started.promise;
+  now = 30000;
+  guard.refreshRoster();
+  expect(await guard.check(web2("https://93.184.216.36/"))).toBe("blocked");
+  answer.resolve(["93.184.216.34"]);
+  expect(await check).toBe("roster");
+  expect(lookedUp).toEqual(["first.example"]);
+});
+
+test("adding a literal validator invalidates the target even without a new DNS answer", async () => {
+  const roster: string[] = [];
+  const started = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<string[]>();
+  const guard = new Web2Guard(() => roster, "0.0.0.0", () => {
+    started.resolve();
+    return answer.promise;
+  });
+  const target = web2("https://alias.example/");
+  const check = guard.check(target);
+  await started.promise;
+  roster.push("https://93.184.216.36/");
+  guard.refreshRoster();
+  answer.resolve(["93.184.216.36"]);
+  expect(await check).toBe("roster");
+  expect(await guard.check(target)).toBe("blocked");
+});
+
+test("an unchanged roster with reordered DNS answers does not invalidate a pending target", async () => {
+  let now = 0;
+  const started = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<string[]>();
+  const addresses = ["203.0.113.10", "203.0.113.11"];
+  const guard = new Web2Guard(() => ["https://node.example/"], "0.0.0.0", async host => {
+    if (host === "node.example") return now ? [...addresses].reverse() : addresses;
+    started.resolve();
+    return answer.promise;
+  }, { now: () => now });
+  guard.refreshRoster();
+  now = 29900;
+  const check = guard.check(web2("https://public.example/"));
+  await started.promise;
+  now = 30000;
+  guard.refreshRoster();
+  await Bun.sleep(0);
+  answer.resolve(["93.184.216.34"]);
+  expect(await check).toBeUndefined();
 });
 
 test("cold retirement resolves the missing address before allowing web2 targets", async () => {
@@ -313,6 +488,24 @@ test("an in-flight roster answer is still protected after removal", async () => 
   answer.resolve(["203.0.113.1"]);
   expect(await check).toBe("blocked");
   expect(await guard.check(web2("http://203.0.113.1/"))).toBe("blocked");
+});
+
+test("active address history overflow fails closed for the retirement grace period", async () => {
+  let now = 0;
+  const roster = ["https://node.example/"];
+  const addresses = Array.from({ length: 8193 }, (_, i) => `2001:db8::${i.toString(16)}`);
+  const guard = new Web2Guard(() => roster, "0.0.0.0", async () =>
+    now ? ["203.0.113.10"] : addresses, { now: () => now });
+  const safe = web2("https://93.184.216.34/");
+  expect(await guard.check(safe)).toBeUndefined();
+  now = 30000;
+  expect(await guard.check(safe)).toBeUndefined();
+  guard.retire(roster.pop()!);
+  await Bun.sleep(0);
+  expect(await guard.check(safe)).toBe("roster");
+  expect(await guard.check(transaction("native"))).toBeUndefined();
+  now += 3600000;
+  expect(await guard.check(safe)).toBeUndefined();
 });
 
 test("retirement overflow fails closed only through the displaced entry's expiry", async () => {

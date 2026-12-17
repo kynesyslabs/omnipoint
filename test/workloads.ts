@@ -34,6 +34,12 @@ async function hold(ip: string, body: string, length: number, pause: boolean) {
 
 const start = performance.now();
 async function worker(i: number) {
+  if (scenario.startsWith("drip")) {
+    // Four addresses per /24 across eight networks. Reconnect on close.
+    const ip = `10.0.${i % 8}.${1 + (Math.floor(i / 8) % 4)}`;
+    const body = confirm("drip").padEnd(16000);
+    while (true) await hold(ip, body, 16384, false);
+  }
   if (scenario.startsWith("read-")) {
     const networks = Number(scenario.slice(5));
     const ip = `10.0.${i % networks}.${networks === 8 ? Math.floor(i / networks) + 1 : 1}`;
@@ -99,4 +105,5 @@ const size: Record<string, number> = {
   "read-6": 6 * 26, "read-8": 8 * 24, "read-12": 12 * 26,
   cpu: 4, nat4: 4, nat50: 50, app: 25, latency: 1, slowPool: 1, rotation: 1, pausedExec: 128,
 };
-await Promise.all(Array.from({ length: size[scenario]! }, (_, i) => worker(i)));
+const length = scenario.startsWith("drip") ? Number(scenario.slice(4)) : size[scenario]!;
+await Promise.all(Array.from({ length }, (_, i) => worker(i)));
