@@ -1,12 +1,7 @@
 import type { Limits } from "../types.js";
 
-const walletReads = new Set([
-  "getNetworkInfo", "getNetworkParameters",
-  "getAddressNonce", "getAddressInfo", "getLastBlockNumber", "getLastBlockHash",
-  "getBlockByNumber", "getBlockByHash", "getBlocks", "getTxByHash", "getTransactionStatus",
-  "getTransactionHistory", "getTransactions", "token.getToken", "token.getBalance",
-  "token.getAllowance", "token.getTokensOf", "token.callView",
-]);
+import { BRIDGE_METHODS, BULK_READS, GCR_READS, NODE_READS, WALLET_READS } from "./whitelist.js";
+import type { GetRoute } from "./routes.js";
 
 // Scan once, even on an incomplete first chunk. Only decode possible
 // routing keys (seven letters, at most six bytes each in escaped form).
@@ -98,7 +93,17 @@ export class MethodPrefix {
   }
 }
 
-export function classify(body: ArrayBuffer | undefined, hint?: "read" | "execute") {
+export type Classified = {
+  readonly kind: "read" | "execute";
+  readonly forbidden?: true; readonly invalid?: true; readonly ambiguous?: true;
+  readonly wallet?: boolean; readonly bulk?: boolean; readonly height?: boolean; readonly nonce?: boolean;
+  readonly hash?: string; readonly transaction?: any; readonly nodeKey?: string; readonly broadcast?: boolean;
+  // A web2ProxyRequest, shaped as a web2 transaction for Web2Guard.check.
+  readonly web2?: unknown;
+};
+
+export function classify(body: ArrayBuffer | undefined, hint?: "read" | "execute", route?: GetRoute): Classified {
+  if (route) return { kind: "read", bulk: route.bulk } as const;
   let rpc;
   const json = new TextDecoder().decode(body);
   const flags = scan(json, false);
@@ -115,7 +120,10 @@ export function classify(body: ArrayBuffer | undefined, hint?: "read" | "execute
   }
   if (Array.isArray(rpc)) return { kind: "read", invalid: true } as const;
   const param = Array.isArray(rpc?.params) && rpc.params.length === 1 ? rpc.params[0] : undefined;
-  if (rpc?.method !== "execute" && rpc?.method !== "nodeCall") return { kind, forbidden: true } as const;
+  if (rpc?.method !== "execute" && rpc?.method !== "nodeCall") {
+    const read = Array.isArray(rpc?.params) ? otherRead(rpc.method, rpc.params) : undefined;
+    return read ?? { kind, forbidden: true } as const;
+  }
   if (!param && !Array.isArray(rpc.params)) return { kind, forbidden: true } as const;
   if (!param || typeof param !== "object" || Array.isArray(param) ||
       (Object.hasOwn(param, "type") && param.type !== rpc.method) || param.method != null ||
@@ -125,9 +133,9 @@ export function classify(body: ArrayBuffer | undefined, hint?: "read" | "execute
   }
   if (rpc.method === "nodeCall") {
     const message = param.message;
-    if (!walletReads.has(message) || param.extra) return { kind: "read", forbidden: true } as const;
+    if (!NODE_READS.has(message) || param.extra) return { kind: "read", forbidden: true } as const;
     const wallet = message === "getAddressNonce" || message === "getAddressInfo";
-    const bulk = message === "getTransactions" || message === "getBlocks" || message === "getTransactionHistory";
+    const bulk = BULK_READS.has(message) && (WALLET_READS.has(message) || !wallet);
     return { kind: "read", wallet, bulk, height: message === "getLastBlockNumber", nonce: message === "getAddressNonce" } as const;
   }
 
@@ -173,6 +181,39 @@ function collectHashes(hashes: Set<string>, value: any) {
 }
 
 // Bound retained key bytes as well as the number of entries.
+const isObject = (value: unknown): value is Record<string, any> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const onlyKeys = (value: Record<string, unknown>, keys: string[]) =>
+  Object.keys(value).every(key => keys.includes(key));
+
+// Read calls other than nodeCall. The node reads only `method` and
+// `params[0]` for these, so the checks hold params[0] to what the node uses.
+function otherRead(method: unknown, params: unknown[]) {
+  const param = params[0];
+  if (method === "gcr_routine") {
+    if (params.length !== 1 || !isObject(param) || !onlyKeys(param, ["method", "params"]) ||
+        !GCR_READS.has(param.method) || (param.params !== undefined && !Array.isArray(param.params))) return;
+    return { kind: "read", bulk: BULK_READS.has(param.method) } as const;
+  }
+  if (method === "bridge") {
+    if (params.length !== 1 || !isObject(param) || !onlyKeys(param, ["method", "chain", "params"]) ||
+        !BRIDGE_METHODS.has(param.method) || !Array.isArray(param.params)) return;
+    return { kind: "read", bulk: false } as const;
+  }
+  // Answered 501 by current nodes; forwarded so clients see the node's answer.
+  if (method === "nativeBridge") {
+    if (params.length < 1 || params.length > 2 || !isObject(param)) return;
+    return { kind: "read", bulk: false } as const;
+  }
+  // The node fetches the URL itself, so the target goes through the same
+  // checks as a web2 transaction's.
+  if (method === "web2ProxyRequest") {
+    if (params.length !== 1 || !isObject(param) || !isObject(param.message) ||
+        (Object.hasOwn(param, "type") && param.type !== method)) return;
+    return { kind: "read", bulk: false, web2: { content: { data: ["web2Request", param] } } } as const;
+  }
+}
+
 export function nodeKey(value: unknown): string | undefined {
   return typeof value === "string" && value.length <= 8194
     ? /^(?:0x)?([0-9a-f]{1,8192})$/i.exec(value)?.[1]?.toLowerCase() : undefined;

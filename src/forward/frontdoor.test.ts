@@ -324,7 +324,7 @@ test("signing metadata uses ordinary reads and keeps the nodeCall restrictions",
     expect((await f.post(body)).status).toBe(200);
     expect((await f.post({ ...body, params: [{ message, extra: "confirmTx" }] })).status).toBe(403);
   }
-  const denied = await f.post({ method: "nodeCall", params: [{ message: "getValidatorInfo" }] });
+  const denied = await f.post({ method: "nodeCall", params: [{ message: "getPeerlist" }] });
   expect(denied.status).toBe(403);
   expect(await denied.json()).toMatchObject({ error: { code: -32601 } });
   expect(f.hits).toHaveLength(2);
@@ -1259,8 +1259,9 @@ test("two SDK wallets sharing an address can connect and read the correct nonce"
   const wallets = [new Demos(), new Demos()];
   await Promise.all(wallets.map(d => d.connect(f.url + "rpc/")));
   expect(await Promise.all(wallets.map(d => d.getAddressNonce("aa")))).toEqual([7, 7]);
+  // Body-bound SDK calls read both from the node they then sign for.
   const pair = await Promise.all(["publickey", "genesisBlock"].map(path => fetch(f.url + path)));
-  expect(pair.every(r => r.status === 403)).toBe(true);
+  expect(pair.every(r => r.status === 200)).toBe(true);
 });
 
 test("a paused IPv4 response leaves room for a neighbour's nonce", async () => {
@@ -1757,14 +1758,14 @@ test("SDK transaction status polls use the ordinary read pool", async () => {
   expect(f.hits).toEqual(["a"]);
 });
 
-test("only wallet envelopes, paths and verbs are accepted", async () => {
+test("only listed envelopes, paths and verbs are accepted", async () => {
   const f = fixture();
   for (const method of ["consensus_routine", "hello_peer", "mempool", "gcr_routine", "sync", "peerlist"]) {
     const r = await f.post({ ...readCall, method });
     expect(r.status).toBe(403);
     expect(await r.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32601 } });
   }
-  for (const message of ["getPeerlist", "getPeerIdentity", "getValidators", "getMempool", "sync", "getTweet", ""]) {
+  for (const message of ["getPeerlist", "getPeerIdentity", "getPeerInfo", "getPeerlistHash", "sync", "hots", ""]) {
     expect((await f.post({ method: "nodeCall", params: [{ message }] })).status).toBe(403);
   }
   expect((await f.post(tx("unknown", "a"))).status).toBe(403);
@@ -2708,4 +2709,70 @@ test("two clients confirming the same transaction retain independent receipts", 
     expect(affinity.claim("h", "http://a", client)).toBeDefined();
     expect(affinity.claim("h", "http://a", client)).toBeUndefined();
   }
+});
+
+test("listed node GET routes go upstream with their query; other GET routes never do", async () => {
+  const f = fixture(quiet, ["a"]);
+  const r = await fetch(f.url + "rpc/storage-program/abc/fields?x=1");
+  expect(r.status).toBe(200);
+  const seen = new URL(f.received.at(-1)!.url);
+  expect([f.received.at(-1)!.method, seen.pathname, seen.search]).toEqual(["GET", "/storage-program/abc/fields", "?x=1"]);
+  expect((await fetch(f.url + "publickey")).status).toBe(200);
+  for (const path of ["diagnostics", "public_logs", "rate-limit/stats", "mcp", "sse", "peerlist",
+    "storage-program/%2e%2e/all", "storage-program/a/b/c/d/e/f", "info/extra", "zk/nullifier/a%2fb"]) {
+    expect((await fetch(f.url + path)).status).toBe(403);
+  }
+  expect(f.hits).toEqual(["a", "a"]);
+  expect(await (await fetch(f.url)).json()).toEqual({ ok: true });
+});
+
+test("forwards user read calls beyond nodeCall and refuses peer, sync and operator calls", async () => {
+  const f = fixture(quiet, ["a"], async () => ["93.184.216.34"]);
+  const allowed = [
+    { method: "gcr_routine", params: [{ method: "getIdentities", params: ["aa"] }] },
+    { method: "bridge", params: [{ method: "get_trade", chain: "eth", params: [{}] }] },
+    { method: "nodeCall", params: [{ message: "getStorageProgram", data: { address: "x" } }] },
+    { method: "nodeCall", params: [{ message: "getL2PSNonce", data: {} }] },
+    { method: "web2ProxyRequest", params: [{ type: "web2ProxyRequest", message: { web2Request: { raw: { url: "https://public.example/" } } } }] },
+  ];
+  for (const body of allowed) expect((await f.post(body)).status).toBe(200);
+  const refused = [
+    { method: "gcr_routine", params: [{ method: "syncNewBlock", params: [] }] },
+    { method: "gcr_routine", params: [{ method: "getIdentities", params: [], extra: 1 }] },
+    { method: "consensus_routine", params: [{}] },
+    { method: "hello_peer", params: [{}] },
+    { method: "mempool", params: [{}] },
+    { method: "awardPoints", params: [{}] },
+    { method: "nodeCall", params: [{ message: "getPeerlist", data: {} }] },
+    { method: "bridge", params: [{ method: "execute_mock_trade", chain: "eth", params: [{}] }] },
+  ];
+  for (const body of refused) expect((await f.post(body)).status).toBe(403);
+  const ssrf = { method: "web2ProxyRequest", params: [{ message: { web2Request: { raw: { url: "http://10.0.0.1/" } } } }] };
+  const r = await f.post(ssrf);
+  expect(r.status).toBe(403);
+  expect(((await r.json()) as any).error.message).toContain("Web2 request target not allowed");
+  expect(f.hits).toHaveLength(allowed.length);
+});
+
+test("a body-bound call goes only to the node it names, with its credentials", async () => {
+  const f = fixture(c => { c.limits.clientReadRps = 20; }, ["a", "b"]);
+  const key = "ab".repeat(32);
+  f.store.affinity.remember(key, f.endpoints[1]!.url, true);
+  const body = JSON.stringify({ method: "nodeCall", params: [{ message: "requestTLSNproxy", data: { targetUrl: "https://x" } }] });
+  const bound = (bodyHash: string, audience = key) => fetch(f.url + "rpc/", { method: "POST", body, headers: {
+    identity: "ed25519:" + "cd".repeat(32), signature: "ef".repeat(64), timestamp: String(Date.now()),
+    "body-hash": bodyHash, audience: "0x" + audience,
+  } });
+  const hash = createHash("sha256").update(body).digest("hex");
+  for (let i = 0; i < 3; i++) expect((await bound(hash)).status).toBe(200);
+  expect(f.hits).toEqual(["b", "b", "b"]);
+  const sent = f.received.at(-1)!.headers;
+  expect([sent.get("audience"), sent.get("body-hash"), sent.get("signature")]).toEqual(["0x" + key, hash, "ef".repeat(64)]);
+  // SDK-signed calls get local refusals as JSON-RPC errors with HTTP 200.
+  const error = async (res: Promise<Response>) => ((await (await res).json()) as any).error?.message;
+  expect(await error(bound("00".repeat(32)))).toBe("Invalid body-bound credentials");
+  expect(await error(bound(hash, "12".repeat(32)))).toBe("The node this request is signed for is unavailable");
+  f.store.setHealth(f.endpoints[1]!.url, 0, false, false);
+  expect(await error(bound(hash))).toBe("The node this request is signed for is unavailable");
+  expect(f.hits).toEqual(["b", "b", "b"]);
 });

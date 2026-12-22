@@ -1,6 +1,7 @@
 import { MAX_BUFFERED } from "./scheduler.js";
 import type { RPCEndpoint } from "../types.js";
 import { nodeFetch } from "./gateway.js";
+import { nodeGetRoute } from "./routes.js";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -17,11 +18,20 @@ export function stripRpcPrefix(path: string) {
   return path === "/" || path === "/rpc" || path === "/rpc/" ? "/" : undefined;
 }
 
+// `path` is "/" (the RPC route) or a GET route from nodeGetRoute, with its
+// query, placed under the endpoint's own path.
 export function upstreamURL(base: string, path: string) {
-  if (path !== "/") throw new TypeError("Invalid upstream path");
+  if (path !== "/" && nodeGetRoute(path)?.path !== path) throw new TypeError("Invalid upstream path");
   const target = new URL(base);
-  if (!target.pathname.endsWith("/")) target.pathname += "/";
-  target.search = target.hash = "";
+  target.hash = "";
+  if (path === "/") {
+    if (!target.pathname.endsWith("/")) target.pathname += "/";
+    target.search = "";
+    return target;
+  }
+  const at = path.indexOf("?");
+  target.pathname = target.pathname.replace(/\/+$/, "") + (at < 0 ? path : path.slice(0, at));
+  target.search = at < 0 ? "" : path.slice(at);
   return target;
 }
 
@@ -44,6 +54,7 @@ export function supportedEncoding(headers: Headers) {
 // Keep small, fully drained requests reusable without retaining a second
 // copy of the body. Both early refusal and mid-upload refusal share this cap.
 const REFUSAL_MS = 1000;
+const CLIENT_CREDENTIALS = ["accept", "identity", "signature", "timestamp", "body-hash", "audience"];
 export class RefusalDrains {
   private active = 0;
   private clients = new Map<string, number>();
@@ -163,9 +174,11 @@ export async function forwardRequest(
 ): Promise<Response> {
   const url = upstreamURL(endpoint.url, path);
 
+  const get = req.method === "GET";
   const headers = new Headers();
-  headers.set("content-type", "application/json");
-  for (const name of credentials ? ["accept", "identity", "signature", "timestamp"] : ["accept"]) {
+  if (!get) headers.set("content-type", "application/json");
+  // The node checks client credentials; body-bound ones name it as audience.
+  for (const name of credentials ? CLIENT_CREDENTIALS : ["accept"]) {
     const value = req.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
@@ -173,9 +186,9 @@ export async function forwardRequest(
   headers.set("accept-encoding", "identity");
 
   const upstream = await nodeFetch(endpoint.url, url, {
-    method: "POST",
+    method: get ? "GET" : "POST",
     headers,
-    body,
+    body: get ? undefined : body,
     signal: detached ? AbortSignal.timeout(30000) : AbortSignal.any([req.signal, AbortSignal.timeout(30000)]),
     redirect: "manual",
     decompress: false,

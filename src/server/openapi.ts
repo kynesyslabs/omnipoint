@@ -195,7 +195,7 @@ export const OPENAPI_SPEC = {
       post: {
         summary: "Forward POST to upstream RPC",
         description:
-          "Forwards only approved wallet nodeCall reads and execute confirmTx or broadcastTx. Also available at / and /rpc/.",
+          "Forwards listed user reads (nodeCall, gcr_routine, bridge, web2ProxyRequest) and execute confirmTx or broadcastTx. Also available at / and /rpc/.",
         operationId: "forwardRpcPost",
         tags: ["Meta RPC"],
         requestBody: {

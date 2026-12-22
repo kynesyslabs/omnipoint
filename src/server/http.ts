@@ -12,6 +12,8 @@ import { Limiter, clientAddress, clientNetwork, clientKey } from "../forward/cli
 import { MethodPrefix, classify, confirmedKey } from "../forward/rpc.js";
 import { RefusalDrains, forwardRequest, stripRpcPrefix, readBody, TooLarge, OverBudget, UploadTimeout, supportedEncoding } from "../forward/proxy.js";
 import { Web2Guard, MAX_WEB2_HOSTS, type Lookup, type GuardOptions } from "../forward/web2.js";
+import { nodeGetRoute } from "../forward/routes.js";
+import { boundAudience } from "../forward/bound.js";
 
 class IdentityConflict extends Error {}
 
@@ -292,7 +294,10 @@ export function createServer(
       }
       const reqId = nextReqId();
       try {
-        const pathname = isReserved ? url.pathname : stripRpcPrefix(rawPath);
+        // GET "/" answers SDK connect locally; listed node GET routes go upstream.
+        const route = !isReserved && method === "GET" && stripRpcPrefix(rawPath) === undefined
+          ? nodeGetRoute(rawPath) : undefined;
+        const pathname = isReserved ? url.pathname : stripRpcPrefix(rawPath) ?? route?.path;
         const verbOK = isReserved ? method === (pathname === "/refresh" ? "POST" : "GET")
           : method === "POST" || method === "GET";
         const encodingOK = supportedEncoding(req.headers);
@@ -313,7 +318,7 @@ export function createServer(
           return rejectUpload(refuse(413, "Request too large", -32600));
         }
         // SDK connect needs no upload permit, read turn or upstream quota.
-        if (health || (!isReserved && method === "GET")) {
+        if (health || (!isReserved && method === "GET" && !route)) {
           const denied = slot.connect();
           return denied ? limited(req, denied) : health ? management(req, url, method) : Response.json({ ok: true });
         }
@@ -361,7 +366,7 @@ export function createServer(
           if (denied) return limited(req, denied);
           return await management(req, url, method);
         }
-        const rpc = classify(body, hint);
+        const rpc = classify(body, hint, route);
         if (rpc.forbidden || rpc.invalid || /[,\s]/.test(req.headers.get("identity") ?? "")) {
           const denied = slot.refuseEnvelope();
           if (denied) return limited(req, denied, hint === "execute");
@@ -405,9 +410,14 @@ export function createServer(
           restore?.();
           return limited(req, delay, rpc.kind === "execute");
         }
-        if (rpc.kind === "execute") {
+        // A body-bound call is signed for one node: send it there or nowhere.
+        const audience = req.headers.has("audience") ? boundAudience(req.headers, body) : undefined;
+        if (audience === null || (audience && rpc.kind === "execute")) {
+          return refuse(400, "Invalid body-bound credentials", -32600);
+        }
+        if (rpc.kind === "execute" || rpc.web2) {
           // After admission, so the lookups are paid from the sender's share.
-          const verdict = await web2.check(rpc.transaction, ip, network, req.signal);
+          const verdict = await web2.check(rpc.kind === "execute" ? rpc.transaction : rpc.web2, ip, network, req.signal);
           if (verdict === "busy") return limited(req, 1, true);
           if (verdict === "roster") return refuse(503, "Web2 request cannot be checked while a validator address is unresolved. Retry later.");
           if (verdict) return refuse(403, verdict === "blocked" ? "Web2 request target not allowed"
@@ -423,10 +433,15 @@ export function createServer(
           endpoints = endpoints.filter(e => !store.validatorLimits.shared(e.endpoint.url));
           if (!endpoints.length) return refuse(401, "PQC confirmation requires a validator with client attribution");
         }
-        if (!rpc.broadcast) endpoints = preferred(endpoints);
-        const nodeUrl = rpc.nodeKey && affinity.get(rpc.nodeKey);
+        if (!rpc.broadcast && !audience) endpoints = preferred(endpoints);
+        const pinned = rpc.nodeKey ?? audience;
+        const nodeUrl = pinned && affinity.get(pinned);
         const target = nodeUrl && endpoints.find(e => e.endpoint.url === nodeUrl &&
           e.healthy && (!e.stale || config.forward.allowStale))?.endpoint;
+        if (audience && !target) {
+          return refuse(503, affinity.disputed(audience) ? "Conflicting identities for the node this request is signed for"
+            : "The node this request is signed for is unavailable");
+        }
         if (rpc.broadcast && !target) {
           forwardMetrics.affinity_misses++;
           if (rpc.nodeKey && affinity.disputed(rpc.nodeKey)) {
@@ -437,8 +452,9 @@ export function createServer(
         }
         const operation = rpc.kind === "read" ? (rpc.nonce ? "nonce" : "read") : rpc.broadcast ? "broadcast" : "confirm";
         let signer: string | undefined;
-        let credentials = pqc;
-        if (!pqc && (req.headers.has("identity") || req.headers.has("signature"))) {
+        // The audience node verifies body-bound credentials itself.
+        let credentials = pqc || !!audience;
+        if (!credentials && (req.headers.has("identity") || req.headers.has("signature"))) {
           const info = agreedNetworkInfo(roster, config.chainId);
           // During bootstrap a fresh login can travel to the node, but
           // only a fully verified transaction may spend signer credit.
@@ -492,7 +508,7 @@ export function createServer(
             return attempt ? rpcError(502, "Upstream failed, outcome unknown") :
               refuse(503, "Upstream no longer eligible");
           }
-          const canRetry = rpc.kind === "read" && config.forward.strategy === "failover" && attempt < maxRetries;
+          const canRetry = rpc.kind === "read" && !target && config.forward.strategy === "failover" && attempt < maxRetries;
           if (canRetry) endpoints = endpoints.filter(e => e.endpoint.url !== ep.url);
           const retry = canRetry && strategy(endpoints, config.forward.allowStale, 0);
           const start = Date.now();

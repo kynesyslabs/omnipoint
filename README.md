@@ -533,12 +533,14 @@ objects with uncompressed UTF-8 bodies. Unsupported content codings and
 charsets return 415. JSON batches return 400. Use exactly one object in `params`.
 Conflicting routing fields and missing transaction hashes return 400.
 
-### Wallet allowlist (Demos SDK)
+### Allowlist (Demos SDK)
 
 Set the SDK URL to `/`, `/rpc` or `/rpc/`. `Demos.connect` checks that URL
-with a local GET. Only POSTs can reach the configured upstream root.
-Requests with a suffix or query and unsupported wallet calls return a
-JSON-RPC error with HTTP 403. Other verbs return 405.
+with a local GET. POSTs to that URL reach the upstream RPC route; GETs of
+the node routes listed below reach the same route upstream, with their
+query. Other paths and unsupported calls return a JSON-RPC error with
+HTTP 403. Other verbs return 405. The lists live in
+`src/forward/whitelist.ts` (POST) and `src/forward/routes.ts` (GET).
 
 | Top-level method | Selector in `params[0]` | SDK helper |
 |---|---|---|
@@ -563,17 +565,38 @@ JSON-RPC error with HTTP 403. Other verbs return 405.
 | `nodeCall` | `message: token.getTokensOf` | `DemosTokens.getTokensOf` |
 | `nodeCall` | `message: token.callView` | `DemosTokens.callView` |
 
-Peer discovery, mempool, sync, consensus and other validator operations
-are excluded, including SDK peer and mempool helpers. Non-wallet services
-such as social lookups, IPFS and TLSNotary are also outside this API.
+Beyond the wallet calls above:
 
-**Web2 (DAHR) targets.** `Web2Proxy.startProxy` in SDK 2.11.6 fetches
-through the top-level `web2ProxyRequest` method, which is not on this
-allowlist (HTTP 403), so `startProxy` cannot complete through OmniPoint.
-A DemosWork script with a web2 step (from `prepareWeb2Step`), or a
-`web2Request` transaction built elsewhere, names URLs for validators to
-fetch. OmniPoint checks those URLs before forwarding a `confirmTx` or
-`broadcastTx`. These fields are read:
+| Top-level method | Allowed in `params[0]` |
+|---|---|
+| `nodeCall` | chain, block header and proof reads; identity proof lookups (`getTweet`, `getDiscordMessage`, `getDomainProof`, `resolveUdDomain`, `getNativeSubnetsTxs`); TLSNotary (`requestTLSNproxy`, `tlsnotary.*`); L2PS reads (`getL2PS*`); validator, governance, storage program and atomic work reads |
+| `gcr_routine` | every read (`getIdentities`, `getPoints`, `getReferralInfo`, `getNomisScore`, storage program reads, ...); never `syncNewBlock` or `updateSyncData` |
+| `bridge` | `get_trade`, `execute_trade` |
+| `nativeBridge` | forwarded as is |
+| `web2ProxyRequest` | target checked like a web2 transaction (below) |
+
+GET routes: `/info`, `/version`, `/ping`, `/publickey`, `/genesis`,
+`/genesisBlock`, `/identities`, `/storage-program/...`, `/tlsnotary/info`,
+`/tlsnotary/health`, `/zk/merkle-root`, `/zk/merkle/proof/<c>`,
+`/zk/nullifier/<h>`. Path segments may not contain encoded dots, slashes or
+backslashes.
+
+Peer discovery, mempool, sync, consensus, operator calls and node
+diagnostics (`/diagnostics`, `/public_logs`, `/rate-limit/stats`, `/mcp`,
+`/sse`, `/peerlist`) are excluded.
+
+**Body-bound calls.** A request with an `audience` header (SDK
+`bodyBoundNodeCall`, storage reader proofs) is signed for one node. OmniPoint
+checks that `body-hash` is the hash of this body, forwards `identity`,
+`signature`, `timestamp`, `body-hash` and `audience` to the node with that
+key and nowhere else, and answers 503 when that node is not healthy. The
+node verifies the signature.
+
+**Web2 (DAHR) targets.** `web2ProxyRequest`, a DemosWork script with a web2
+step (from `prepareWeb2Step`), or a `web2Request` transaction names URLs for
+validators to fetch. OmniPoint checks those URLs before forwarding a
+`web2ProxyRequest`, `confirmTx` or `broadcastTx`. These fields are read:
+- `params[0].message.web2Request.raw.url` of a `web2ProxyRequest`.
 - `content.data[1].message.web2Request.raw.url` and `.result.targetUrl`.
 - `content.data[1].steps[*].content.raw.url` and `.result.targetUrl` for
   steps with `context: "web2"`.
@@ -736,6 +759,17 @@ and one directory GET per selected seed per poll. Regional counters are independ
 A client moving between instances can exceed its combined node quota.
 
 ### Running in front of validators
+
+**Gateway signature.** Validators on mainnet and the launch rehearsal serve
+user calls only when a gateway key they list signed the request for them.
+Set `OMNIPOINT_GATEWAY_KEY` to the gateway's Ed25519 seed (64 hex
+characters); `serve` logs the matching public key. With it set, every
+request to a node, probes included, carries `gateid`, `gatesig`, `gatetime`,
+`gatebody` and `gatefor` (the client IP the node then rate-limits by).
+OmniPoint reads each node's key and genesis hash from its open `/publickey`
+and `/genesisBlock` routes. The format is in the node repository,
+`docs/design/omnipoint-gateway-gate.md`. Without the key, gated validators
+refuse every user call from this instance.
 
 - Firewall validator HTTP RPC ports to allow only fellow validators and OmniPoint
   addresses. Set `TRUSTED_PROXIES` on the validators to OmniPoint's
