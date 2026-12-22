@@ -1,4 +1,5 @@
 import { readBody } from "../forward/proxy.js";
+import { nodeFetch } from "../forward/gateway.js";
 import type { PingResult } from "../types.js";
 
 function buildBody(message: string) {
@@ -24,7 +25,7 @@ export async function pingEndpoint(url: string, timeoutMs: number): Promise<Ping
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const res = await fetch(url, {
+    const res = await nodeFetch(url, new URL(url), {
       method: "POST", redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(buildBody("getLastBlockNumber")),

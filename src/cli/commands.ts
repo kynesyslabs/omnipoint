@@ -3,6 +3,7 @@ import { EndpointStore } from "../store/endpointStore.js";
 import { ProbeScheduler } from "../probe/scheduler.js";
 import { Scorer } from "../store/scorer.js";
 import { createServer } from "../server/http.js";
+import { GatewaySigner, setGatewaySigner } from "../forward/gateway.js";
 import { fetchSource } from "../source/fetcher.js";
 import { pingEndpoint } from "../probe/pinger.js";
 import { handshakeEndpoint } from "../probe/handshaker.js";
@@ -24,6 +25,15 @@ function makeLogger(level: string) {
 
 export async function serveCommand(config: Config) {
   const logger = makeLogger(config.logLevel);
+  // The private key comes from the environment only, never from a file in the repo.
+  const seed = process.env.OMNIPOINT_GATEWAY_KEY?.trim();
+  if (seed) {
+    const signer = GatewaySigner.fromSeed(seed);
+    setGatewaySigner(signer);
+    logger.info(`Signing node requests as gateway ${signer.publicKey}`);
+  } else {
+    logger.warn("OMNIPOINT_GATEWAY_KEY is not set: gated validators will refuse forwarded user calls");
+  }
   const store = new EndpointStore(config.probe.windowSize, config.limits, config.expectedNodeKeys);
   const scheduler = new ProbeScheduler(store, config, logger);
   const scorer = new Scorer(config);

@@ -1,5 +1,6 @@
 import { readBody } from "../forward/proxy.js";
 import { nodeKey } from "../forward/rpc.js";
+import { nodeFetch, nodeURL } from "../forward/gateway.js";
 import type { HandshakeResult, FailureCategory, NetworkInfo } from "../types.js";
 
 function buildBody(message: string) {
@@ -36,7 +37,7 @@ async function fetchPeerIdentity(
 ): Promise<{ identity: string; latencyMs: number }> {
   const start = Date.now();
   // Nodes have no getPeerIdentity nodeCall; identity is served by GET /info.
-  const res = await fetch(url + "/info", { signal, redirect: "error" });
+  const res = await nodeFetch(url, nodeURL(url, "/info"), { signal, redirect: "error" });
   const latencyMs = Date.now() - start;
 
   if (!res.ok) {
@@ -62,7 +63,7 @@ async function fetchBlockNumber(
   signal: AbortSignal
 ): Promise<{ blockNumber: number | null; latencyMs: number }> {
   const start = Date.now();
-  const res = await fetch(url, {
+  const res = await nodeFetch(url, new URL(url), {
     redirect: "error", method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(buildBody("getLastBlockNumber")),
@@ -92,7 +93,7 @@ async function fetchBlockNumber(
 // pass the identity and block checks without reporting their fork state.
 async function fetchNetworkInfo(url: string, signal: AbortSignal): Promise<NetworkInfo | undefined> {
   try {
-    const res = await fetch(url, {
+    const res = await nodeFetch(url, new URL(url), {
       method: "POST", redirect: "error", signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(buildBody("getNetworkInfo")),

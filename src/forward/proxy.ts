@@ -1,5 +1,6 @@
 import { MAX_BUFFERED } from "./scheduler.js";
 import type { RPCEndpoint } from "../types.js";
+import { nodeFetch } from "./gateway.js";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -171,14 +172,14 @@ export async function forwardRequest(
   headers.set("X-Forwarded-For", clientIp);
   headers.set("accept-encoding", "identity");
 
-  const upstream = await fetch(url, {
+  const upstream = await nodeFetch(endpoint.url, url, {
     method: "POST",
     headers,
     body,
     signal: detached ? AbortSignal.timeout(30000) : AbortSignal.any([req.signal, AbortSignal.timeout(30000)]),
     redirect: "manual",
     decompress: false,
-  });
+  } as RequestInit, clientIp);
   const responseHeaders = new Headers(upstream.headers);
   for (const key of HOP_BY_HOP) responseHeaders.delete(key);
   return new Response(upstream.body, {

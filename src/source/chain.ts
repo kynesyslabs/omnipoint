@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 import { readBody } from "../forward/proxy.js";
 import { nodeKey } from "../forward/rpc.js";
+import { nodeFetch, nodeURL } from "../forward/gateway.js";
 import type { RPCEndpoint } from "../types.js";
 import type { ValidatorLimits } from "../forward/validator.js";
 import { cap, type Source } from "./fetcher.js";
@@ -61,7 +62,7 @@ export function roster(block: any, source: Source, directory?: unknown) {
 }
 
 async function peerDirectory(seed: string) {
-  const response = await fetch(seed + "/peerlist", {
+  const response = await nodeFetch(seed, nodeURL(seed, "/peerlist"), {
     redirect: "error", signal: AbortSignal.timeout(5000), headers: { "accept-encoding": "identity" },
   });
   if (!response.ok) {
@@ -85,7 +86,7 @@ export function mergeRoster(source: Source, members?: RPCEndpoint[]) {
 
 async function call(url: string, message: string, data: object, limits: ValidatorLimits) {
   if (!limits.control(url)) throw new Error("Discovery POST quota exhausted");
-  const response = await fetch(url, {
+  const response = await nodeFetch(url, new URL(url), {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
     headers: { "content-type": "application/json", "accept-encoding": "identity" },
     body: JSON.stringify({ method: "nodeCall", params: [{ type: "nodeCall", message, data,
