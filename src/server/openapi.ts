@@ -4,7 +4,7 @@ export const OPENAPI_SPEC = {
     title: "OmniPoint API",
     description:
       "OmniPoint is a transparent RPC load balancer and health monitor for Demos Network nodes. " +
-      "Use the Meta RPC URL (`/rpc/*`) to forward JSON-RPC requests to the healthiest upstream endpoint automatically.",
+      "Use the Meta RPC URL (`/rpc`) to forward JSON-RPC requests to the healthiest upstream endpoint automatically.",
     version: "1.0.0",
     contact: {
       name: "OmniPoint",
@@ -30,9 +30,10 @@ export const OPENAPI_SPEC = {
               "application/json": {
                 schema: {
                   type: "object",
-                  required: ["status", "version", "uptime", "endpoints", "source"],
+                  required: ["status", "version", "uptime", "endpoints"],
                   properties: {
-                    status: { type: "string", example: "ok" },
+                    degraded: { type: "boolean", description: "Bootstrap fallback or insufficient eligible validator capacity" },
+                    status: { type: "string", enum: ["ok", "degraded"], example: "ok" },
                     version: { type: "string", example: "1.0.0" },
                     uptime: { type: "integer", description: "Uptime in seconds" },
                     endpoints: {
@@ -42,15 +43,7 @@ export const OPENAPI_SPEC = {
                         total: { type: "integer" },
                         healthy: { type: "integer" },
                         stale: { type: "integer" },
-                      },
-                    },
-                    source: {
-                      type: "object",
-                      required: ["url", "lastFetch", "error"],
-                      properties: {
-                        url: { type: "string" },
-                        lastFetch: { type: "integer", description: "Unix timestamp" },
-                        error: { type: ["string", "null"] },
+                        disputed: { type: "integer" },
                       },
                     },
                   },
@@ -63,25 +56,22 @@ export const OPENAPI_SPEC = {
     },
     "/status": {
       get: {
-        summary: "Full status snapshot",
-        description: "Returns all endpoints with their latest probe results, scores, health flags, and rolling windows.",
+        summary: "RPC status summary",
+        description: "Returns all endpoints with their latest probe results, scores, and health flags.",
         operationId: "getStatus",
         tags: ["Status"],
+        security: [{ bearerAuth: [] }],
         responses: {
           "200": {
-            description: "Full status snapshot",
+            description: "RPC status summary",
             content: {
               "application/json": {
                 schema: {
                   type: "object",
-                  required: ["endpoints", "sourceError", "fetchedAt"],
+                  required: ["summary", "rpcs"],
                   properties: {
-                    endpoints: {
-                      type: "array",
-                      items: { $ref: "#/components/schemas/EndpointState" },
-                    },
-                    sourceError: { type: ["string", "null"] },
-                    fetchedAt: { type: "integer" },
+                    summary: { type: "object", properties: { degraded: { type: "boolean" } } },
+                    rpcs: { type: "array", items: { type: "object" } },
                   },
                 },
               },
@@ -96,6 +86,7 @@ export const OPENAPI_SPEC = {
         description: "Returns detailed status for a single endpoint by its human-readable name.",
         operationId: "getEndpointStatus",
         tags: ["Status"],
+        security: [{ bearerAuth: [] }],
         parameters: [
           {
             name: "name",
@@ -131,6 +122,7 @@ export const OPENAPI_SPEC = {
         description: "Returns Prometheus-format metrics for scraping.",
         operationId: "getMetrics",
         tags: ["Metrics"],
+        security: [{ bearerAuth: [] }],
         responses: {
           "200": {
             description: "Prometheus text format",
@@ -149,7 +141,7 @@ export const OPENAPI_SPEC = {
         description:
           "Force re-fetch of the RPC list and immediate probe cycle. " +
           "Requires `Authorization: Bearer <token>` if `auth.refreshToken` is configured. " +
-          "Returns 404 if refresh is not configured.",
+          "Returns 403 if refresh is not configured.",
         operationId: "postRefresh",
         tags: ["Control"],
         security: [{ bearerAuth: [] }],
@@ -176,7 +168,7 @@ export const OPENAPI_SPEC = {
               },
             },
           },
-          "404": {
+          "403": {
             description: "Refresh endpoint not configured",
             content: {
               "application/json": {
@@ -195,60 +187,17 @@ export const OPENAPI_SPEC = {
         },
       },
     },
-    "/rpc/{path}": {
-      "x-summary": "Meta RPC forwarder",
+    "/rpc": {
       get: {
-        summary: "Forward GET to upstream RPC",
-        description:
-          "Transparently forwards the request to the best available upstream Demos RPC endpoint. " +
-          "The `/rpc` prefix is stripped before forwarding. Supports all HTTP methods.",
-        operationId: "forwardRpcGet",
-        tags: ["Meta RPC"],
-        parameters: [
-          {
-            name: "path",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Path to forward (e.g. `/` or `/some/path`)",
-          },
-        ],
-        responses: {
-          "200": {
-            description: "Upstream response (varies by RPC method)",
-          },
-          "502": {
-            description: "Bad Gateway — upstream failed and retries exhausted",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/Error" },
-              },
-            },
-          },
-          "503": {
-            description: "No healthy upstream endpoints available",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/Error" },
-              },
-            },
-          },
-        },
+        summary: "Local SDK connection check",
+        responses: { "200": { description: "OmniPoint is listening" } },
       },
       post: {
         summary: "Forward POST to upstream RPC",
         description:
-          "Transparently forwards JSON-RPC POST requests to the best available upstream Demos RPC endpoint.",
+          "Forwards listed user reads (nodeCall, gcr_routine, bridge, web2ProxyRequest) and execute confirmTx or broadcastTx. Also available at / and /rpc/.",
         operationId: "forwardRpcPost",
         tags: ["Meta RPC"],
-        parameters: [
-          {
-            name: "path",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-          },
-        ],
         requestBody: {
           description: "JSON-RPC request body",
           required: true,
@@ -380,7 +329,7 @@ export const OPENAPI_SPEC = {
       bearerAuth: {
         type: "http",
         scheme: "bearer",
-        description: "Bearer token for POST /refresh",
+        description: "Bearer token for management routes",
       },
     },
   },

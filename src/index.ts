@@ -9,6 +9,14 @@ async function main() {
 
   switch (command) {
     case "serve":
+      // Bun reads this once at startup, before JS can change process.env.
+      // Keep operator overrides and allow room for probes beside forwards.
+      const exec = "execve" in process && process.execve;
+      if (typeof exec === "function" && process.platform !== "win32" && !process.env.BUN_CONFIG_MAX_HTTP_REQUESTS) {
+        exec(process.execPath, process.argv, {
+          ...process.env, BUN_CONFIG_MAX_HTTP_REQUESTS: String(config.limits.globalConcurrency + 384),
+        });
+      }
       await serveCommand(config);
       break;
     case "probe":

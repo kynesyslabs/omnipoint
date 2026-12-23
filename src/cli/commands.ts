@@ -3,6 +3,7 @@ import { EndpointStore } from "../store/endpointStore.js";
 import { ProbeScheduler } from "../probe/scheduler.js";
 import { Scorer } from "../store/scorer.js";
 import { createServer } from "../server/http.js";
+import { GatewaySigner, setGatewaySigner } from "../forward/gateway.js";
 import { fetchSource } from "../source/fetcher.js";
 import { pingEndpoint } from "../probe/pinger.js";
 import { handshakeEndpoint } from "../probe/handshaker.js";
@@ -24,34 +25,20 @@ function makeLogger(level: string) {
 
 export async function serveCommand(config: Config) {
   const logger = makeLogger(config.logLevel);
-  const store = new EndpointStore(config.probe.windowSize);
+  // The private key comes from the environment only, never from a file in the repo.
+  const seed = process.env.OMNIPOINT_GATEWAY_KEY?.trim();
+  if (seed) {
+    const signer = GatewaySigner.fromSeed(seed);
+    setGatewaySigner(signer);
+    logger.info(`Signing node requests as gateway ${signer.publicKey}`);
+  } else {
+    logger.warn("OMNIPOINT_GATEWAY_KEY is not set: gated validators will refuse forwarded user calls");
+  }
+  const store = new EndpointStore(config.probe.windowSize, config.limits, config.expectedNodeKeys);
   const scheduler = new ProbeScheduler(store, config, logger);
   const scorer = new Scorer(config);
 
-  // Initial fetch
-  try {
-    const endpoints = await fetchSource(config.source.url);
-    store.updateEndpoints(endpoints);
-    logger.info(`Loaded ${endpoints.length} endpoints from ${config.source.url}`);
-  } catch (err: any) {
-    logger.error(`Initial source fetch failed: ${err.message}`);
-    store.setSourceError(err.message);
-  }
-
-  // Periodic source refresh
-  let sourceTimer: ReturnType<typeof setInterval> | null = null;
-  async function refreshSource() {
-    try {
-      const endpoints = await fetchSource(config.source.url);
-      store.updateEndpoints(endpoints);
-      store.setSourceError(null);
-      logger.info(`Refreshed source: ${endpoints.length} endpoints`);
-    } catch (err: any) {
-      logger.error(`Source refresh failed: ${err.message}`);
-      store.setSourceError(err.message);
-    }
-  }
-  sourceTimer = setInterval(refreshSource, config.source.refreshIntervalSec * 1000);
+  await scheduler.discover();
 
   // Periodic scoring
   const scoreTimer = setInterval(() => scorer.recalculate(store), 5000);
@@ -77,20 +64,7 @@ export async function serveCommand(config: Config) {
   const { server } = createServer(config, store, scheduler, scorer, logger);
   logger.info(`OmniPoint listening on http://${config.server.host}:${config.server.port}`);
 
-  // Restore snapshot on startup if present
-  if (config.persist.snapshotPath) {
-    const { existsSync, readFileSync } = await import("fs");
-    if (existsSync(config.persist.snapshotPath)) {
-      try {
-        const snap = JSON.parse(readFileSync(config.persist.snapshotPath, "utf-8"));
-        store.restore(snap);
-        logger.info("Restored snapshot from disk");
-      } catch (err: any) {
-        logger.error(`Restore failed: ${err.message}`);
-      }
-    }
-  }
-
+  // Snapshots are diagnostic only. Never restore eligibility before live probes.
   // Keep process alive
   await new Promise(() => {});
 }
@@ -113,7 +87,7 @@ function formatTable(rows: string[][]): string {
 
 export async function probeCommand(config: Config) {
   const logger = makeLogger(config.logLevel);
-  const store = new EndpointStore(config.probe.windowSize);
+  const store = new EndpointStore(config.probe.windowSize, config.limits, config.expectedNodeKeys);
 
   try {
     const endpoints = await fetchSource(config.source.url);
@@ -166,7 +140,7 @@ export async function listCommand(config: Config) {
 
 export async function watchCommand(config: Config) {
   const logger = makeLogger(config.logLevel);
-  const store = new EndpointStore(config.probe.windowSize);
+  const store = new EndpointStore(config.probe.windowSize, config.limits, config.expectedNodeKeys);
   const scheduler = new ProbeScheduler(store, config, logger);
   const scorer = new Scorer(config);
 
@@ -216,7 +190,7 @@ export async function watchCommand(config: Config) {
 }
 
 export async function bestCommand(config: Config) {
-  const store = new EndpointStore(config.probe.windowSize);
+  const store = new EndpointStore(config.probe.windowSize, config.limits, config.expectedNodeKeys);
 
   try {
     const endpoints = await fetchSource(config.source.url);

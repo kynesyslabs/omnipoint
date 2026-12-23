@@ -1,18 +1,23 @@
 {
   "source": {
     "url": "file://rpc-list.json",
+    "chain": true,
+    "targetValidators": 20,
     "refreshIntervalSec": 600
   },
   "probe": {
-    "pingIntervalSec": 60,
+    "pingIntervalSec": 2,
     "handshakeIntervalSec": 300,
     "pingTimeoutMs": 5000,
     "handshakeTimeoutMs": 10000,
     "windowSize": 20,
-    "maxBlockLag": 5
+    "maxBlockLag": 5,
+    "minPingRatio": 0.9,
+    "maxLatencyMs": 500
   },
   "forward": {
-    "strategy": "best",
+    "strategy": "round_robin",
+    "sharedAddress": false,
     "maxRetries": 2,
     "allowStale": false
   },
@@ -20,5 +25,31 @@
     "port": 8080,
     "host": "0.0.0.0"
   },
-  "logLevel": "info"
+  "logLevel": "info",
+  "limits": {
+    "maxBodyBytes": 1048576,
+    "maxReadBodyBytes": 16384,
+    "clientReadReplyBps": 4194304,
+    "globalReadReplyBps": 67108864,
+    "maxReplyBytes": 8388608,
+    "maxExecuteReplyBytes": 1048576,
+    "clientReplyBytes": 37748736,
+    "globalReplyBytes": 486539264,
+    "maxClients": 10000,
+    "clientConcurrency": 8,
+    "globalConcurrency": 640,
+    "clientReadRps": 64,
+    "clientReadBps": 2097152,
+    "globalReadRps": 500,
+    "globalReadBps": 33554432,
+    "clientExecuteRps": 50,
+    "clientExecuteBps": 1048576,
+    "globalExecuteRps": 200,
+    "globalExecuteBps": 16777216,
+    "affinityTtlSec": 360,
+    "maxAffinities": 20000
+  },
+  "trustForwardedFor": [],
+  "executePool": [],
+  "readPool": []
 }

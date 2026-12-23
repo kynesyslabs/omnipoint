@@ -1,4 +1,7 @@
-import type { HandshakeResult, FailureCategory } from "../types.js";
+import { readBody } from "../forward/proxy.js";
+import { nodeKey } from "../forward/rpc.js";
+import { nodeFetch, nodeURL } from "../forward/gateway.js";
+import type { HandshakeResult, FailureCategory, NetworkInfo } from "../types.js";
 
 function buildBody(message: string) {
   return {
@@ -34,7 +37,7 @@ async function fetchPeerIdentity(
 ): Promise<{ identity: string; latencyMs: number }> {
   const start = Date.now();
   // Nodes have no getPeerIdentity nodeCall; identity is served by GET /info.
-  const res = await fetch(url + "/info", { signal });
+  const res = await nodeFetch(url, nodeURL(url, "/info"), { signal, redirect: "error" });
   const latencyMs = Date.now() - start;
 
   if (!res.ok) {
@@ -43,7 +46,7 @@ async function fetchPeerIdentity(
 
   let data: any;
   try {
-    data = await res.json();
+    data = JSON.parse(new TextDecoder().decode(await readBody(res, 65536)));
   } catch {
     throw new ProbeError("protocol_error", "Invalid JSON", latencyMs);
   }
@@ -52,7 +55,7 @@ async function fetchPeerIdentity(
     throw new ProbeError("protocol_error", "No identity in /info", latencyMs);
   }
 
-  return { identity: data.identity, latencyMs };
+  return { identity: nodeKey(data.identity) ?? data.identity, latencyMs };
 }
 
 async function fetchBlockNumber(
@@ -60,8 +63,8 @@ async function fetchBlockNumber(
   signal: AbortSignal
 ): Promise<{ blockNumber: number | null; latencyMs: number }> {
   const start = Date.now();
-  const res = await fetch(url, {
-    method: "POST",
+  const res = await nodeFetch(url, new URL(url), {
+    redirect: "error", method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(buildBody("getLastBlockNumber")),
     signal,
@@ -74,7 +77,7 @@ async function fetchBlockNumber(
 
   let data: any;
   try {
-    data = await res.json();
+    data = JSON.parse(new TextDecoder().decode(await readBody(res, 65536)));
   } catch {
     throw new ProbeError("protocol_error", "Invalid JSON", latencyMs);
   }
@@ -84,6 +87,32 @@ async function fetchBlockNumber(
   }
 
   return { blockNumber: typeof data.response === "number" ? data.response : null, latencyMs };
+}
+
+// Optional, independently metered nodeCall. Older validators can still
+// pass the identity and block checks without reporting their fork state.
+async function fetchNetworkInfo(url: string, signal: AbortSignal): Promise<NetworkInfo | undefined> {
+  try {
+    const res = await nodeFetch(url, new URL(url), {
+      method: "POST", redirect: "error", signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(buildBody("getNetworkInfo")),
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      return;
+    }
+    const rpc = JSON.parse(new TextDecoder().decode(await readBody(res, 65536)));
+    if (rpc?.result !== 200 || rpc.error) return;
+    const { chainId, forks } = rpc.response;
+    const signatureDomain = forks?.signatureDomain?.activated;
+    const nonceEnforcement = forks?.nonceEnforcement?.activated;
+    if (typeof signatureDomain !== "boolean" || typeof nonceEnforcement !== "boolean" ||
+        (chainId !== null && (!Number.isSafeInteger(chainId) || chainId < 0))) return;
+    return { chainId, signatureDomain, nonceEnforcement };
+  } catch {
+    return;
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -135,25 +164,28 @@ function makeFailureResult(
 
 async function tryHandshake(
   url: string,
-  timeoutMs: number
-): Promise<{ success: true; identity: string; blockNumber: number | null; latencyMs: number } | { success: false; err: any; elapsed: number }> {
+  timeoutMs: number, permit: () => boolean
+): Promise<{ success: true; networkInfo?: NetworkInfo; identity: string; blockNumber: number | null; latencyMs: number } | { success: false; err: any; elapsed: number }> {
   const start = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const { identity } = await fetchPeerIdentity(url, controller.signal);
+    if (!permit()) throw new Error("Local probe quota");
     const { blockNumber } = await fetchBlockNumber(url, controller.signal);
+    const latencyMs = Date.now() - start;
+    const networkInfo = permit() ? await fetchNetworkInfo(url, controller.signal) : undefined;
     clearTimeout(timer);
-    return { success: true, identity, blockNumber, latencyMs: Date.now() - start };
+    return { success: true, identity, blockNumber, latencyMs, networkInfo };
   } catch (err: any) {
     clearTimeout(timer);
     return { success: false, err, elapsed: Date.now() - start };
   }
 }
 
-export async function handshakeEndpoint(url: string, timeoutMs: number): Promise<HandshakeResult> {
-  const first = await tryHandshake(url, timeoutMs);
+export async function handshakeEndpoint(url: string, timeoutMs: number, permit = () => true): Promise<HandshakeResult> {
+  const first = await tryHandshake(url, timeoutMs, permit);
 
   if (first.success) {
     return {
@@ -161,6 +193,7 @@ export async function handshakeEndpoint(url: string, timeoutMs: number): Promise
       timestamp: Date.now(),
       success: true,
       peerIdentity: first.identity,
+      networkInfo: first.networkInfo,
       blockNumber: first.blockNumber,
       latencyMs: first.latencyMs,
       failure: "ok",
@@ -169,7 +202,7 @@ export async function handshakeEndpoint(url: string, timeoutMs: number): Promise
 
   // Retry after 3 seconds
   await sleep(3000);
-  const second = await tryHandshake(url, timeoutMs);
+  const second = await tryHandshake(url, timeoutMs, permit);
 
   if (second.success) {
     return {
@@ -177,6 +210,7 @@ export async function handshakeEndpoint(url: string, timeoutMs: number): Promise
       timestamp: Date.now(),
       success: true,
       peerIdentity: second.identity,
+      networkInfo: second.networkInfo,
       blockNumber: second.blockNumber,
       latencyMs: first.elapsed + 3000 + (second as any).latencyMs,
       failure: "ok",

@@ -1,3 +1,5 @@
+import { readBody } from "../forward/proxy.js";
+import { nodeFetch } from "../forward/gateway.js";
 import type { PingResult } from "../types.js";
 
 function buildBody(message: string) {
@@ -23,16 +25,16 @@ export async function pingEndpoint(url: string, timeoutMs: number): Promise<Ping
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const res = await fetch(url, {
-      method: "POST",
+    const res = await nodeFetch(url, new URL(url), {
+      method: "POST", redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(buildBody("getLastBlockNumber")),
       signal: controller.signal,
     });
-    clearTimeout(timer);
     const latencyMs = Date.now() - start;
 
     if (!res.ok) {
+      await res.body?.cancel();
       return {
         kind: "ping",
         timestamp: Date.now(),
@@ -46,7 +48,7 @@ export async function pingEndpoint(url: string, timeoutMs: number): Promise<Ping
 
     let data: any;
     try {
-      data = await res.json();
+      data = JSON.parse(new TextDecoder().decode(await readBody(res, 65536, undefined, timeoutMs)));
     } catch {
       return {
         kind: "ping",
@@ -82,7 +84,6 @@ export async function pingEndpoint(url: string, timeoutMs: number): Promise<Ping
       failure: "ok",
     };
   } catch (err: any) {
-    clearTimeout(timer);
     if (err.name === "AbortError") {
       return {
         kind: "ping",
@@ -103,5 +104,5 @@ export async function pingEndpoint(url: string, timeoutMs: number): Promise<Ping
       failure: "network_error",
       error: err.message ?? String(err),
     };
-  }
+  } finally { clearTimeout(timer); }
 }

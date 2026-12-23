@@ -10,6 +10,7 @@ export interface RPCEndpoint {
   name: string;
   weight: number;
   tags: string[];
+  chainKey?: string;
 }
 
 export interface PingResult {
@@ -22,7 +23,14 @@ export interface PingResult {
   error?: string;
 }
 
+export interface NetworkInfo {
+  chainId: number | null;
+  signatureDomain: boolean;
+  nonceEnforcement: boolean;
+}
+
 export interface HandshakeResult {
+  networkInfo?: NetworkInfo;
   kind: "handshake";
   timestamp: number;
   success: boolean;
@@ -43,6 +51,8 @@ export interface EndpointState {
   window: ProbeWindow;
   score: number;
   healthy: boolean;
+  rechecking?: boolean;
+  proxyBlocked?: boolean;
   stale: boolean;
   lastPing: PingResult | null;
   lastHandshake: HandshakeResult | null;
@@ -51,10 +61,45 @@ export interface EndpointState {
 
 export type ForwardStrategy = "best" | "round_robin" | "failover";
 
+export interface Limits {
+  maxBodyBytes: number;
+  maxReadBodyBytes: number;
+  clientReadReplyBps: number;
+  globalReadReplyBps: number;
+  maxReplyBytes: number;
+  maxExecuteReplyBytes: number;
+  clientReplyBytes: number;
+  globalReplyBytes: number;
+  maxClients: number;
+  clientConcurrency: number;
+  globalConcurrency: number;
+  clientReadRps: number;
+  clientReadBps: number;
+  globalReadRps: number;
+  globalReadBps: number;
+  clientExecuteRps: number;
+  clientExecuteBps: number;
+  globalExecuteRps: number;
+  globalExecuteBps: number;
+  affinityTtlSec: number;
+  maxAffinities: number;
+}
+
 export interface Config {
+  chainId?: number;
+  limits: Limits;
+  trustForwardedFor: string[];
+  // This instance's public addresses, refused as web2 targets in addition
+  // to its interface addresses (and instead of them when enumeration fails).
+  ownAddresses: string[];
+  expectedNodeKeys: Record<string, string>;
+  executePool: string[];
+  readPool: string[];
   source: {
     url: string;
     refreshIntervalSec: number;
+    chain?: boolean;
+    targetValidators?: number;
   };
   probe: {
     pingIntervalSec: number;
@@ -63,11 +108,15 @@ export interface Config {
     handshakeTimeoutMs: number;
     windowSize: number;
     maxBlockLag: number;
+    maxLatencyMs?: number;
+    minPingRatio?: number;
   };
   forward: {
     strategy: ForwardStrategy;
     maxRetries: number;
     allowStale: boolean;
+    sharedAddress?: boolean;
+    sharedAddressUrls?: string[];
   };
   server: {
     port: number;
