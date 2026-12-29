@@ -11,6 +11,8 @@ const DEFAULTS: Config = {
   trustForwardedFor: [],
   ownAddresses: [],
   readPool: [],
+  l2psSubnets: [],
+  tlsnPool: [],
   executePool: [],
   limits: {
     maxBodyBytes: 1048576,
@@ -106,7 +108,7 @@ function loadConfigFile(path: string): Partial<Config> {
   return fromFlat(JSON.parse(raw));
 }
 
-const lists = ["trustForwardedFor", "ownAddresses", "readPool", "executePool"] as const;
+const lists = ["trustForwardedFor", "ownAddresses", "readPool", "executePool", "l2psSubnets", "tlsnPool"] as const;
 const limitKeys = Object.keys(DEFAULTS.limits) as (keyof Config["limits"])[];
 
 function envName(key: string) {

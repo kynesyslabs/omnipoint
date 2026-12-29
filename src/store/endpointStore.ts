@@ -134,7 +134,8 @@ export class EndpointStore {
     if (result.success && result.peerIdentity) {
       this.affinity.remember(result.peerIdentity, url, true);
     }
-    state.lastHandshake = result;
+    // A failed handshake or a subnet the node gave no answer for keeps the last answer.
+    state.lastHandshake = { ...result, subnets: { ...state.lastHandshake?.subnets, ...result.subnets } };
     state.window.handshakes.push(result);
     if (state.window.handshakes.length > this.windowSize) {
       state.window.handshakes.shift();

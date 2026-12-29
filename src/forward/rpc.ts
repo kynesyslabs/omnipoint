@@ -1,6 +1,6 @@
 import type { Limits } from "../types.js";
 
-import { BRIDGE_METHODS, BULK_READS, GCR_READS, NODE_READS, WALLET_READS } from "./whitelist.js";
+import { BRIDGE_METHODS, BULK_READS, GCR_READS, L2PS_READS, NODE_READS, TLSN_READS, WALLET_READS } from "./whitelist.js";
 import type { GetRoute } from "./routes.js";
 
 // Scan once, even on an incomplete first chunk. Only decode possible
@@ -100,10 +100,16 @@ export type Classified = {
   readonly hash?: string; readonly transaction?: any; readonly nodeKey?: string; readonly broadcast?: boolean;
   // A web2ProxyRequest, shaped as a web2 transaction for Web2Guard.check.
   readonly web2?: unknown;
+  // The L2PS subnet the call is for: only its member nodes can serve it.
+  readonly subnet?: string;
+  // Needs a node with a TLSNotary relay.
+  readonly tlsn?: boolean;
 };
 
+const uid = (value: unknown) => typeof value === "string" && value ? value : undefined;
+
 export function classify(body: ArrayBuffer | undefined, hint?: "read" | "execute", route?: GetRoute): Classified {
-  if (route) return { kind: "read", bulk: route.bulk } as const;
+  if (route) return { kind: "read", bulk: route.bulk, tlsn: route.tlsn } as const;
   let rpc;
   const json = new TextDecoder().decode(body);
   const flags = scan(json, false);
@@ -136,7 +142,8 @@ export function classify(body: ArrayBuffer | undefined, hint?: "read" | "execute
     if (!NODE_READS.has(message) || param.extra) return { kind: "read", forbidden: true } as const;
     const wallet = message === "getAddressNonce" || message === "getAddressInfo";
     const bulk = BULK_READS.has(message) && (WALLET_READS.has(message) || !wallet);
-    return { kind: "read", wallet, bulk, height: message === "getLastBlockNumber", nonce: message === "getAddressNonce" } as const;
+    return { kind: "read", wallet, bulk, height: message === "getLastBlockNumber", nonce: message === "getAddressNonce",
+      subnet: L2PS_READS.has(message) ? uid(param.data?.l2psUid) : undefined, tlsn: TLSN_READS.has(message) || undefined } as const;
   }
 
   const broadcast = param.extra === "broadcastTx";
@@ -171,7 +178,14 @@ export function classify(body: ArrayBuffer | undefined, hint?: "read" | "execute
   }
   if (hashes.size !== 1) return { kind: "execute", invalid: true } as const;
   if (broadcast && keys.size !== 1) return { kind: "execute", invalid: true } as const;
-  return { kind: "execute", hash: [...hashes][0]!, transaction: param.data, nodeKey: [...keys][0], broadcast } as const;
+  return { kind: "execute", hash: [...hashes][0]!, transaction: param.data, nodeKey: [...keys][0], broadcast,
+    subnet: broadcast ? undefined : subnetOf(param.data) } as const;
+}
+
+function subnetOf(transaction: any): string | undefined {
+  const content = transaction?.content;
+  // The node dispatches on content.type.
+  return content?.type === "l2psEncryptedTx" && Array.isArray(content.data) ? uid(content.data[1]?.l2ps_uid) : undefined;
 }
 
 function collectHashes(hashes: Set<string>, value: any) {

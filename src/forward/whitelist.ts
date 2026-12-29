@@ -36,6 +36,14 @@ export const NODE_READS: ReadonlySet<string> = new Set([
   "getAtomicWorkCapability", "getAtomicWorkReceipt", "getAtomicWorkStatus",
 ]);
 
+// Answered from what only a member of the subnet holds. getL2PSNonce is chain
+// state, so any node answers it.
+export const L2PS_READS: ReadonlySet<string> = new Set([
+  "getL2PSParticipationById", "getL2PSMempoolInfo", "getL2PSTransactions", "getL2PSAccountTransactions",
+]);
+
+export const TLSN_READS: ReadonlySet<string> = new Set(["requestTLSNproxy", "tlsnotary.getInfo"]);
+
 // gcr_routine sub-methods: every read. syncNewBlock and updateSyncData are
 // validator pushes.
 export const GCR_READS: ReadonlySet<string> = new Set([

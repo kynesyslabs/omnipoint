@@ -95,7 +95,14 @@ export function createServer(
   };
   const preferred = (all: EndpointState[]) => preferredPool(all, config.forward.allowStale,
     config.probe.maxLatencyMs ?? 500, targetValidators);
-  const degraded = (all: EndpointState[]) => store.bootstrapFallback ||
+  // Nodes able to serve a call that not every node can.
+  const capable = (all: EndpointState[], subnet?: string, tlsn?: boolean) => all.filter(e =>
+    (!subnet || !config.l2psSubnets.includes(subnet) || e.lastHandshake?.subnets?.[subnet] === true) &&
+    (!tlsn || !config.tlsnPool.length || config.tlsnPool.includes(e.endpoint.name)));
+  const unserved = (all: EndpointState[]) =>
+    config.l2psSubnets.some(subnet => !preferred(capable(candidates(all, true), subnet)).length) ||
+    (config.tlsnPool.length > 0 && !preferred(capable(candidates(all, false), undefined, true)).length);
+  const degraded = (all: EndpointState[]) => store.bootstrapFallback || unserved(all) ||
     preferred(candidates(all, true)).length < targetValidators ||
     preferred(candidates(all, false)).length < targetValidators;
 
@@ -433,7 +440,12 @@ export function createServer(
           endpoints = endpoints.filter(e => !store.validatorLimits.shared(e.endpoint.url));
           if (!endpoints.length) return refuse(401, "PQC confirmation requires a validator with client attribution");
         }
-        if (!rpc.broadcast && !audience) endpoints = preferred(endpoints);
+        // A confirmed or body-bound call goes back to the node it names.
+        if (!rpc.broadcast && !audience) {
+          endpoints = capable(endpoints, rpc.subnet, rpc.tlsn);
+          if (!endpoints.length && rpc.subnet) return refuse(503, "No available node is a member of this L2PS subnet");
+          endpoints = preferred(endpoints);
+        }
         const pinned = rpc.nodeKey ?? audience;
         const nodeUrl = pinned && affinity.get(pinned);
         const target = nodeUrl && endpoints.find(e => e.endpoint.url === nodeUrl &&

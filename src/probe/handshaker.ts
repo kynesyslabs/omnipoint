@@ -3,7 +3,7 @@ import { nodeKey } from "../forward/rpc.js";
 import { nodeFetch, nodeURL } from "../forward/gateway.js";
 import type { HandshakeResult, FailureCategory, NetworkInfo } from "../types.js";
 
-function buildBody(message: string) {
+function buildBody(message: string, data: Record<string, unknown> = {}) {
   return {
     method: "nodeCall",
     params: [
@@ -13,7 +13,7 @@ function buildBody(message: string) {
         sender: null,
         receiver: null,
         timestamp: null,
-        data: {},
+        data,
         extra: "",
       },
     ],
@@ -115,6 +115,33 @@ async function fetchNetworkInfo(url: string, signal: AbortSignal): Promise<Netwo
   }
 }
 
+// Optional like getNetworkInfo: no answer leaves the subnet out of the result.
+async function fetchSubnets(
+  url: string, subnets: readonly string[], signal: AbortSignal, permit: () => boolean,
+): Promise<Record<string, boolean>> {
+  const found: Record<string, boolean> = {};
+  for (const l2psUid of subnets) {
+    if (!permit()) break;
+    try {
+      const res = await nodeFetch(url, new URL(url), {
+        method: "POST", redirect: "error", signal,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildBody("getL2PSParticipationById", { l2psUid })),
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        continue;
+      }
+      const rpc = JSON.parse(new TextDecoder().decode(await readBody(res, 65536)));
+      const answer = rpc?.result === 200 ? rpc.response?.participating : undefined;
+      if (typeof answer === "boolean") found[l2psUid] = answer;
+    } catch {
+      continue;
+    }
+  }
+  return found;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -164,8 +191,8 @@ function makeFailureResult(
 
 async function tryHandshake(
   url: string,
-  timeoutMs: number, permit: () => boolean
-): Promise<{ success: true; networkInfo?: NetworkInfo; identity: string; blockNumber: number | null; latencyMs: number } | { success: false; err: any; elapsed: number }> {
+  timeoutMs: number, permit: () => boolean, l2ps: readonly string[]
+): Promise<{ success: true; networkInfo?: NetworkInfo; subnets: Record<string, boolean>; identity: string; blockNumber: number | null; latencyMs: number } | { success: false; err: any; elapsed: number }> {
   const start = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -176,16 +203,18 @@ async function tryHandshake(
     const { blockNumber } = await fetchBlockNumber(url, controller.signal);
     const latencyMs = Date.now() - start;
     const networkInfo = permit() ? await fetchNetworkInfo(url, controller.signal) : undefined;
+    const subnets = await fetchSubnets(url, l2ps, controller.signal, permit);
     clearTimeout(timer);
-    return { success: true, identity, blockNumber, latencyMs, networkInfo };
+    return { success: true, identity, blockNumber, latencyMs, networkInfo, subnets };
   } catch (err: any) {
     clearTimeout(timer);
     return { success: false, err, elapsed: Date.now() - start };
   }
 }
 
-export async function handshakeEndpoint(url: string, timeoutMs: number, permit = () => true): Promise<HandshakeResult> {
-  const first = await tryHandshake(url, timeoutMs, permit);
+export async function handshakeEndpoint(url: string, timeoutMs: number, permit = () => true,
+  l2ps: readonly string[] = []): Promise<HandshakeResult> {
+  const first = await tryHandshake(url, timeoutMs, permit, l2ps);
 
   if (first.success) {
     return {
@@ -194,6 +223,7 @@ export async function handshakeEndpoint(url: string, timeoutMs: number, permit =
       success: true,
       peerIdentity: first.identity,
       networkInfo: first.networkInfo,
+      subnets: first.subnets,
       blockNumber: first.blockNumber,
       latencyMs: first.latencyMs,
       failure: "ok",
@@ -202,7 +232,7 @@ export async function handshakeEndpoint(url: string, timeoutMs: number, permit =
 
   // Retry after 3 seconds
   await sleep(3000);
-  const second = await tryHandshake(url, timeoutMs, permit);
+  const second = await tryHandshake(url, timeoutMs, permit, l2ps);
 
   if (second.success) {
     return {
@@ -211,6 +241,7 @@ export async function handshakeEndpoint(url: string, timeoutMs: number, permit =
       success: true,
       peerIdentity: second.identity,
       networkInfo: second.networkInfo,
+      subnets: second.subnets,
       blockNumber: second.blockNumber,
       latencyMs: first.elapsed + 3000 + (second as any).latencyMs,
       failure: "ok",

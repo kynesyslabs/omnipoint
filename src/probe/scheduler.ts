@@ -192,7 +192,8 @@ export class ProbeScheduler {
           const result = await handshakeEndpoint(
             state.endpoint.url,
             this.config.probe.handshakeTimeoutMs,
-            () => this.store.validatorLimits.control(state.endpoint.url)
+            () => this.store.validatorLimits.control(state.endpoint.url),
+            this.config.l2psSubnets
           );
           if (this.store.getByUrl(state.endpoint.url) === state) {
             if (!urgent && (this.checks.has(state) || previous !== state.lastHandshake)) return { success: false };
