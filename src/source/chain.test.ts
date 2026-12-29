@@ -63,6 +63,14 @@ test("discovery accepts published origins only and skips ambiguous entries", () 
     .map(e => e.chainKey)).toEqual(["cc"]);
 });
 
+test("discovery accepts chain-listed validators on any unprivileged port", () => {
+  const source = parseSource(["https://a.demos.sh"]);
+  for (const url of ["http://8.8.4.4:53550", "http://8.8.4.4:54550", "http://8.8.4.4:54570", "http://node9.demos.sh:54550"])
+    expect(roster(block(3, peer("bc", url)), source).map(e => e.url)).toEqual([url]);
+  for (const url of ["http://8.8.4.4", "http://8.8.4.4:22", "http://10.0.0.1:54550", "http://node.example:54550", "http://evildemos.sh:54550", "http://node9.demos.sh:22"])
+    expect(() => roster(block(3, peer("bc", url)), source)).toThrow("No usable");
+});
+
 test("a replacement validator must handshake with its chain identity and stay within the ping thresholds", () => {
   const cfg = loadConfig([]);
   expect(cfg.forward.strategy).toBe("round_robin");
