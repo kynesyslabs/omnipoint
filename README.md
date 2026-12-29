@@ -523,6 +523,19 @@ These top-level settings take JSON arrays or comma-separated environment values.
 | `ownAddresses` | `OMNIPOINT_OWN_ADDRESSES` | `[]` (interface and listen addresses only) |
 | `executePool` | `OMNIPOINT_EXECUTE_POOL` | `[]` (all source endpoints) |
 | `readPool` | `OMNIPOINT_READ_POOL` | `[]` (all source endpoints) |
+| `l2psSubnets` | `OMNIPOINT_L2PS_SUBNETS` | `[]` (L2PS calls go to any endpoint) |
+| `tlsnPool` | `OMNIPOINT_TLSN_POOL` | `[]` (all source endpoints) |
+
+Not every validator can serve every call. A node without a subnet's key
+refuses that subnet's transactions, and a TLSNotary relay is reachable only
+where the operator published it. `l2psSubnets` lists subnet ids: each
+handshake asks every node whether it is a member, and calls for the subnet
+go only to nodes that said yes, or return 503 when none is available.
+`tlsnPool` lists endpoint names, because a node does not report whether users
+can reach its relay. `/publickey` goes to this pool too: the SDK uses it to
+pick the node it asks for a relay. All other calls still use every endpoint.
+`/health` reports `degraded` when a listed subnet or the pool has no
+available node.
 
 `ownAddresses` lists this instance's public addresses, for example a
 load balancer or NAT address that is not on a local interface. Web2

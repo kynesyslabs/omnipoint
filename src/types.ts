@@ -30,6 +30,9 @@ export interface NetworkInfo {
 }
 
 export interface HandshakeResult {
+  // Configured L2PS subnets: whether this node is a member. A subnet the
+  // node gave no answer for is absent.
+  subnets?: Record<string, boolean>;
   networkInfo?: NetworkInfo;
   kind: "handshake";
   timestamp: number;
@@ -95,6 +98,10 @@ export interface Config {
   expectedNodeKeys: Record<string, string>;
   executePool: string[];
   readPool: string[];
+  // L2PS subnets whose calls go only to member nodes, learned by handshake.
+  l2psSubnets: string[];
+  // Endpoint names with a relay users can reach. Empty means every endpoint.
+  tlsnPool: string[];
   source: {
     url: string;
     refreshIntervalSec: number;

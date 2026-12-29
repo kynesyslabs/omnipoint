@@ -2,7 +2,11 @@
 // a gateway. Diagnostics, logs, rate-limit stats, MCP, SSE and peer routes
 // stay unforwarded.
 
-export type GetRoute = { path: string; bulk: boolean };
+// `tlsn`: the SDK reads /publickey to choose the node it then asks for a
+// TLSNotary relay, so that answer must come from a node that has one.
+export type GetRoute = { path: string; bulk: boolean; tlsn?: boolean };
+
+const TLSN_ROUTES: ReadonlySet<string> = new Set(["/publickey", "/tlsnotary/info", "/tlsnotary/health"]);
 
 const MAX_PATH = 512;
 const MAX_QUERY = 1024;
@@ -36,6 +40,6 @@ export function nodeGetRoute(raw: string): GetRoute | undefined {
   if (path.length > MAX_PATH || query.length > MAX_QUERY || raw.includes("#") || !QUERY.test(query)) return;
   if (path.startsWith("/rpc/")) path = path.slice(4);
   const exact = Object.hasOwn(EXACT, path) ? EXACT[path] : undefined;
-  if (exact !== undefined) return { path: path + query, bulk: exact };
+  if (exact !== undefined) return { path: path + query, bulk: exact, tlsn: TLSN_ROUTES.has(path) || undefined };
   for (const [pattern, bulk] of PATTERNS) if (pattern.test(path)) return { path: path + query, bulk };
 }
