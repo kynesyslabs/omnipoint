@@ -826,16 +826,12 @@ available. Health checks continue. Disk snapshots are diagnostic.
 Set `source.chain: false` for a static operator-managed pool. One-shot
 CLI commands and watch inspect the configured sources directly.
 
-Discovery accepts configured origins, normal HTTPS origins under
-`*.demos.sh`, and public IPv4 literals on HTTPS or HTTP port 53550.
+Discovery accepts configured origins, HTTPS origins under `*.demos.sh`
+on the default port, public IPv4 literals on HTTPS, and both kinds of
+host on HTTP with an explicit port from 1024 up.
 Use explicit configuration for private networks, other DNS zones and
 IPv6 endpoints. Restrict outbound access to approved validator services.
-Use HTTPS on untrusted links. The testnet directory has advertised
-`http://node3.demos.sh:53550` and `http://node4.demos.sh:53550`.
-These named HTTP origins fall outside the default policy, even when
-their keys appear in the block. After verifying the HTTPS services and
-their keys, operators can use `"extra": ["https://node3.demos.sh",
-"https://node4.demos.sh"]` and pin those identities. Keep a single
+Use HTTPS on untrusted links. Keep a single
 canonical URL for each validator. Discovery (including remote JSON
 and Gist configuration), probes and wallet calls never follow redirects.
 Use a direct source URL. One missing directory observation can retain

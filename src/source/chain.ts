@@ -15,14 +15,16 @@ function publishedUrl(raw: unknown, configured: Set<string>) {
       url.search || url.hash || url.pathname !== "/") return;
   const host = url.hostname;
   if (configured.has(url.origin)) return url.origin;
-  if (url.protocol === "https:" && host.endsWith(".demos.sh") && !url.port) return url.origin;
+  if (host.endsWith(".demos.sh") && (url.protocol === "https:" ? !url.port : Number(url.port) >= 1024)) return url.origin;
   if (isIP(host) === 4) {
     const [a, b] = host.split(".").map(Number) as [number, number];
     if (!a || a >= 224 || [10, 127].includes(a) ||
         (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) ||
         (a === 172 && b >= 16 && b <= 31) || (a === 192 && [0, 168, 88].includes(b)) ||
         (a === 198 && [18, 19, 51].includes(b)) || (a === 203 && b === 0)) return;
-    if (url.protocol === "https:" || url.port === "53550") return url.origin;
+    // Validators publish their RPC on any unprivileged port. The roster keeps
+    // only keys in the confirmed block, and a probe checks that key first.
+    if (url.protocol === "https:" || Number(url.port) >= 1024) return url.origin;
   }
 }
 
